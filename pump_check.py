@@ -25,9 +25,15 @@ EARLY_ENABLED = True
 EARLY_WINDOW_MIN = 3           # за какой срок сравниваем (минуты)
 EARLY_VOL_RATIO = 5.0          # во сколько раз оборот выше обычного
 EARLY_MIN_PCT = 1.5            # цена при этом выросла не меньше, чем на столько процентов
-EARLY_MIN_DELTA_USD = 50_000   # минимальный прирост оборота за период (отсекает шум)
+EARLY_MIN_DELTA_USD = 50_000   # верхняя граница нужного прироста оборота за период, $
+EARLY_MIN_DELTA_FLOOR_USD = 8_000  # нижняя граница (для мелких монет), $
+EARLY_DELTA_SHARE = 0.04       # нужный прирост = эта доля суточного оборота (между границами)
 EARLY_MIN_TURNOVER_USD = 200_000
 EARLY_COOLDOWN_MIN = 60
+
+# ---------- Открытый интерес и ставка финансирования (с биржи Gate) ----------
+GATE_ENABLED = True            # если Gate недоступен или монеты там нет, сообщения просто идут без этих строк
+GATE_URL = "https://api.gateio.ws/api/v4/futures/usdt/tickers"
 
 # ---------- Пробой полки ----------
 SHELF_ENABLED = True
@@ -66,6 +72,37 @@ def fetch():
     r = requests.get(URL, timeout=20)
     r.raise_for_status()
     return r.json()["data"]
+
+
+def fetch_gate():
+    """Возвращает {символ: (открытый интерес в контрактах, ставка финансирования в долях)}."""
+    if not GATE_ENABLED:
+        return {}
+    try:
+        r = requests.get(GATE_URL, timeout=10)
+        r.raise_for_status()
+        out = {}
+        for x in r.json():
+            sym = str(x.get("contract", "")).replace("_", "")
+            try:
+                out[sym] = (float(x["total_size"]), float(x.get("funding_rate") or 0))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return out
+    except Exception as e:
+        print("Gate недоступен:", e)
+        return {}
+
+
+def extra_lines(hist, now, oi, funding, minutes, ref=None):
+    """Строки про открытый интерес и ставку финансирования для сообщения."""
+    lines = []
+    ref = ref or reference(hist, now, minutes)
+    if oi and ref and len(ref) >= 4 and ref[3]:
+        lines.append(f"Открытый интерес (Gate) за {(now - ref[0]) / 60:.0f} мин: {(oi / ref[3] - 1) * 100:+.1f}%")
+    if funding is not None:
+        lines.append(f"Ставка финансирования (Gate): {funding * 100:+.3f}%")
+    return lines
 
 
 def load_state():
@@ -116,7 +153,7 @@ def cooled_down(state, key, now, price, direction, cooldown_min, step_pct):
     return age_min >= cooldown_min or (prev[2] == direction and moved >= step_pct)
 
 
-def normal_check(state, sym, now, price, turnover, hist):
+def normal_check(state, sym, now, price, turnover, hist, oi, funding):
     """Возвращает True, если условие основного сигнала выполнено."""
     if turnover < MIN_TURNOVER_USD:
         return False
@@ -141,11 +178,12 @@ def normal_check(state, sym, now, price, turnover, hist):
     for age, change in hits:
         lines.append(f"За {age:.0f} мин: {change:+.1f}%")
     lines.append(f"Оборот за сутки: {turnover/1e6:.1f} млн $")
+    lines += extra_lines(hist, now, oi, funding, 5)
     send("\n".join(lines))
     return True
 
 
-def early_check(state, sym, now, price, turnover, hist):
+def early_check(state, sym, now, price, turnover, hist, oi, funding):
     """Резкий рост оборота вместе с началом роста цены."""
     if not EARLY_ENABLED or turnover < EARLY_MIN_TURNOVER_USD:
         return
@@ -155,7 +193,8 @@ def early_check(state, sym, now, price, turnover, hist):
     dt = now - ref[0]
     delta = turnover - ref[2]                 # прирост суточного оборота за период
     expected = turnover / 86400 * dt          # сколько в среднем набегает за такое время
-    if expected <= 0 or delta < EARLY_MIN_DELTA_USD:
+    need = min(EARLY_MIN_DELTA_USD, max(EARLY_MIN_DELTA_FLOOR_USD, EARLY_DELTA_SHARE * turnover))
+    if expected <= 0 or delta < need:
         return
     ratio = (delta + expected) / expected
     change = (price / ref[1] - 1) * 100
@@ -174,10 +213,11 @@ def early_check(state, sym, now, price, turnover, hist):
         f"Оборот за этот период примерно в {ratio:.0f} раз выше обычного",
         f"Оборот за сутки: {turnover/1e6:.1f} млн $",
     ]
+    lines += extra_lines(hist, now, oi, funding, EARLY_WINDOW_MIN, ref)
     send("\n".join(lines))
 
 
-def shelf_check(state, sym, now, price, turnover, hist):
+def shelf_check(state, sym, now, price, turnover, hist, oi, funding):
     """Пробой полки. Возвращает True, если сообщение отправлено."""
     if not SHELF_ENABLED or turnover < SHELF_MIN_TURNOVER_USD:
         return False
@@ -217,23 +257,25 @@ def shelf_check(state, sym, now, price, turnover, hist):
     if ratio is not None:
         lines.append(f"Оборот сейчас примерно в {ratio:.0f} раз выше обычного")
     lines.append(f"Оборот за сутки: {turnover/1e6:.1f} млн $")
+    lines += extra_lines(hist, now, oi, funding, 5)
     send("\n".join(lines))
     return True
 
 
-def check(state, sym, now, price, turnover):
+def check(state, sym, now, price, turnover, oi=None, funding=None):
     hist = state["hist"].setdefault(sym, [])
-    hist.append([int(now), price, int(turnover)])
+    hist.append([int(now), price, int(turnover), oi])
     state["hist"][sym] = hist = prune(hist, now)
 
-    if normal_check(state, sym, now, price, turnover, hist):
+    if normal_check(state, sym, now, price, turnover, hist, oi, funding):
         return
-    if shelf_check(state, sym, now, price, turnover, hist):
+    if shelf_check(state, sym, now, price, turnover, hist, oi, funding):
         return
-    early_check(state, sym, now, price, turnover, hist)
+    early_check(state, sym, now, price, turnover, hist, oi, funding)
 
 
-def process(state, data, now):
+def process(state, data, now, gate=None):
+    gate = gate or {}
     for x in data:
         sym = x.get("symbol", "")
         if not sym.endswith("USDT"):
@@ -243,7 +285,8 @@ def process(state, data, now):
             turnover = float(x.get("quoteVol") or 0)
         except (TypeError, ValueError):
             continue
-        check(state, sym, now, price, turnover)
+        oi, funding = gate.get(sym, (None, None))
+        check(state, sym, now, price, turnover, oi, funding)
 
 
 def save_state(state):
@@ -260,7 +303,7 @@ def main():
         while True:
             ticks += 1
             try:
-                process(state, fetch(), time.time())
+                process(state, fetch(), time.time(), fetch_gate())
                 polls += 1
             except Exception as e:
                 print("Ошибка опроса:", e)
