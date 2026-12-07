@@ -1,10 +1,11 @@
 """
-Разовая проверка рынка Bitunix. Запускается по расписанию,
-историю цен и оборота хранит в файле state.json рядом со скриптом.
+Проверка рынка Bitunix. Запускается по расписанию и в течение ~4,5 минут
+опрашивает биржу каждые 15 секунд. Историю цен и оборота хранит в state.json.
 
-Два вида сигналов:
+Три вида сигналов:
   РОСТ / ПАДЕНИЕ  - цена резко изменилась за 15 или 60 минут;
-  РАННИЙ СИГНАЛ   - оборот резко вырос (в разы выше обычного) вместе с началом роста цены.
+  РАННИЙ СИГНАЛ   - оборот резко вырос (в разы выше обычного) вместе с началом роста цены;
+  ПРОБОЙ ПОЛКИ    - несколько часов цена стояла в узком диапазоне, затем вышла выше его верха.
 """
 import json
 import os
@@ -13,7 +14,7 @@ import time
 import requests
 
 # ---------- Основные сигналы ----------
-WINDOWS = {15: 8.0, 60: 15.0}  # окно в минутах -> порог изменения в процентах
+WINDOWS = {5: 5.0, 15: 8.0, 60: 15.0}  # окно в минутах -> порог изменения в процентах
 MIN_TURNOVER_USD = 500_000     # минимальный суточный оборот
 ALERT_DOWN = True              # присылать ли и резкие падения
 COOLDOWN_MIN = 60              # не повторять по монете чаще...
@@ -21,17 +22,32 @@ STEP_PCT = 10.0                # ...если цена не ушла дальше
 
 # ---------- Ранний сигнал по обороту ----------
 EARLY_ENABLED = True
-EARLY_WINDOW_MIN = 10          # за какой срок сравниваем
+EARLY_WINDOW_MIN = 3           # за какой срок сравниваем (минуты)
 EARLY_VOL_RATIO = 5.0          # во сколько раз оборот выше обычного
 EARLY_MIN_PCT = 1.5            # цена при этом выросла не меньше, чем на столько процентов
 EARLY_MIN_DELTA_USD = 50_000   # минимальный прирост оборота за период (отсекает шум)
 EARLY_MIN_TURNOVER_USD = 200_000
 EARLY_COOLDOWN_MIN = 60
+
+# ---------- Пробой полки ----------
+SHELF_ENABLED = True
+SHELF_HOURS = 4                # сколько часов цена должна стоять в узком диапазоне
+SHELF_MIN_HISTORY_H = 3        # сколько часов истории нужно собрать, чтобы начать искать полки
+SHELF_MAX_RANGE_PCT = 3.0      # максимальная ширина полки (от низа до верха), проценты
+SHELF_BREAK_PCT = 2.0          # насколько выше верха полки должна выйти цена, проценты
+SHELF_VOL_RATIO = 3.0          # во сколько раз оборот выше обычного при пробое (0 - не проверять)
+SHELF_MIN_TURNOVER_USD = 200_000
+SHELF_COOLDOWN_MIN = 240
 # --------------------------------------
 
 URL = "https://fapi.bitunix.com/api/v1/futures/market/tickers"
 STATE_FILE = "state.json"
-KEEP_MIN = 75
+# ---------- Частота опроса и хранение истории ----------
+POLL_SEC = 15                  # как часто опрашивать биржу внутри одного запуска
+RUN_SEC = 265                  # сколько секунд работает один запуск
+FINE_MIN = 6                   # последние минуты хранятся подробно (каждый опрос)
+KEEP_MIN = 75                  # дальше до этого срока хранится реже (~раз в 4,5 мин)
+KEEP_MAX_MIN = SHELF_HOURS * 60 + 20  # самое старое хранится ещё реже (~раз в 15 мин)
 
 
 def send(text):
@@ -72,6 +88,23 @@ def reference(hist, now, minutes):
     if found and now - found[0] > minutes * 60 * 2:
         return None
     return found
+
+
+def thin(entries, gap_sec):
+    out, last = [], None
+    for h in entries:
+        if last is None or h[0] - last >= gap_sec:
+            out.append(h)
+            last = h[0]
+    return out
+
+
+def prune(hist, now):
+    """Свежие записи хранит подробно, более старые прореживает."""
+    fine = [h for h in hist if h[0] >= now - FINE_MIN * 60]
+    mid = [h for h in hist if now - KEEP_MIN * 60 <= h[0] < now - FINE_MIN * 60]
+    old = [h for h in hist if now - KEEP_MAX_MIN * 60 <= h[0] < now - KEEP_MIN * 60]
+    return thin(old, 14 * 60) + thin(mid, 270) + fine
 
 
 def cooled_down(state, key, now, price, direction, cooldown_min, step_pct):
@@ -144,19 +177,63 @@ def early_check(state, sym, now, price, turnover, hist):
     send("\n".join(lines))
 
 
+def shelf_check(state, sym, now, price, turnover, hist):
+    """Пробой полки. Возвращает True, если сообщение отправлено."""
+    if not SHELF_ENABLED or turnover < SHELF_MIN_TURNOVER_USD:
+        return False
+    window = [h for h in hist if now - SHELF_HOURS * 3600 <= h[0] <= now - EARLY_WINDOW_MIN * 60]
+    if len(window) < 8 or now - window[0][0] < SHELF_MIN_HISTORY_H * 3600:
+        return False
+    hi = max(h[1] for h in window)
+    lo = min(h[1] for h in window)
+    if lo <= 0 or (hi / lo - 1) * 100 > SHELF_MAX_RANGE_PCT:
+        return False
+    breakout = (price / hi - 1) * 100
+    if breakout < SHELF_BREAK_PCT:
+        return False
+
+    ratio = None
+    ref = reference(hist, now, EARLY_WINDOW_MIN)
+    if ref and len(ref) >= 3:
+        dt = now - ref[0]
+        expected = turnover / 86400 * dt
+        if expected > 0:
+            ratio = (turnover - ref[2] + expected) / expected
+    if SHELF_VOL_RATIO > 0 and (ratio is None or ratio < SHELF_VOL_RATIO):
+        return False
+
+    key = "S:" + sym
+    if not cooled_down(state, key, now, price, 1, SHELF_COOLDOWN_MIN, STEP_PCT):
+        return True
+    state["last"][key] = [int(now), price, 1]
+
+    hours = (now - window[0][0]) / 3600
+    lines = [
+        f"🚀 ПРОБОЙ ПОЛКИ  {sym}",
+        f"Цена: {price}",
+        f"Полка: {lo} – {hi} за {hours:.1f} ч (ширина {(hi/lo-1)*100:.1f}%)",
+        f"Выход выше верха: {breakout:+.1f}%",
+    ]
+    if ratio is not None:
+        lines.append(f"Оборот сейчас примерно в {ratio:.0f} раз выше обычного")
+    lines.append(f"Оборот за сутки: {turnover/1e6:.1f} млн $")
+    send("\n".join(lines))
+    return True
+
+
 def check(state, sym, now, price, turnover):
     hist = state["hist"].setdefault(sym, [])
     hist.append([int(now), price, int(turnover)])
-    state["hist"][sym] = hist = [h for h in hist if h[0] >= now - KEEP_MIN * 60]
+    state["hist"][sym] = hist = prune(hist, now)
 
-    if not normal_check(state, sym, now, price, turnover, hist):
-        early_check(state, sym, now, price, turnover, hist)
+    if normal_check(state, sym, now, price, turnover, hist):
+        return
+    if shelf_check(state, sym, now, price, turnover, hist):
+        return
+    early_check(state, sym, now, price, turnover, hist)
 
 
-def main():
-    state = load_state()
-    now = time.time()
-    data = fetch()
+def process(state, data, now):
     for x in data:
         sym = x.get("symbol", "")
         if not sym.endswith("USDT"):
@@ -167,10 +244,33 @@ def main():
         except (TypeError, ValueError):
             continue
         check(state, sym, now, price, turnover)
+
+
+def save_state(state):
     state["hist"] = {k: v for k, v in state["hist"].items() if v}
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, separators=(",", ":"))
-    print("Проверено монет:", len(data))
+
+
+def main():
+    state = load_state()
+    start = time.time()
+    polls = ticks = 0
+    try:
+        while True:
+            ticks += 1
+            try:
+                process(state, fetch(), time.time())
+                polls += 1
+            except Exception as e:
+                print("Ошибка опроса:", e)
+            next_tick = start + ticks * POLL_SEC
+            if next_tick - start > RUN_SEC:
+                break
+            time.sleep(max(0.0, next_tick - time.time()))
+    finally:
+        save_state(state)
+    print("Опросов за запуск:", polls)
 
 
 if __name__ == "__main__":
