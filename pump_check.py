@@ -1,20 +1,26 @@
 """
-Проверка рынка Bitunix. Запускается по расписанию и в течение ~4,5 минут
-опрашивает биржу каждые 15 секунд. Историю цен и оборота хранит в state.json.
+Слежение за резкими движениями монет на Bitunix.
+Запускается по расписанию; один запуск работает ~4,5 минуты и опрашивает
+биржу каждые 15 секунд. История и журнал сигналов хранятся в state.json.
 
-Три вида сигналов:
-  РОСТ / ПАДЕНИЕ  - цена резко изменилась за 15 или 60 минут;
-  РАННИЙ СИГНАЛ   - оборот резко вырос (в разы выше обычного) вместе с началом роста цены;
-  ПРОБОЙ ПОЛКИ    - несколько часов цена стояла в узком диапазоне, затем вышла выше его верха.
+Сигналы:
+  РОСТ / ПАДЕНИЕ     цена резко изменилась за 5, 15 или 60 минут;
+  РАННИЙ СИГНАЛ      всплеск оборота вместе с началом роста (окно 3 минуты);
+  РАЗГОН             устойчивый рост за 30 минут на повышенном обороте;
+  ПРОБОЙ ПОЛКИ       цена стояла в узком диапазоне и вышла выше него;
+  НЕОБЫЧНОЕ ДВИЖЕНИЕ движение намного больше обычного именно для этой монеты.
+Кроме того: итоги качества сигналов раз в сутки и список «горячих монет».
 """
+import bisect
 import json
 import os
 import time
+from statistics import median
 
 import requests
 
 # ---------- Основные сигналы ----------
-WINDOWS = {5: 5.0, 15: 8.0, 60: 15.0}  # окно в минутах -> порог изменения в процентах
+WINDOWS = {5: 5.0, 15: 8.0, 60: 15.0}  # окно в минутах -> порог изменения, %
 MIN_TURNOVER_USD = 500_000     # минимальный суточный оборот
 ALERT_DOWN = True              # присылать ли и резкие падения
 COOLDOWN_MIN = 60              # не повторять по монете чаще...
@@ -24,37 +30,81 @@ STEP_PCT = 10.0                # ...если цена не ушла дальше
 EARLY_ENABLED = True
 EARLY_WINDOW_MIN = 3           # за какой срок сравниваем (минуты)
 EARLY_VOL_RATIO = 5.0          # во сколько раз оборот выше обычного
-EARLY_MIN_PCT = 1.5            # цена при этом выросла не меньше, чем на столько процентов
-EARLY_MIN_DELTA_USD = 50_000   # верхняя граница нужного прироста оборота за период, $
-EARLY_MIN_DELTA_FLOOR_USD = 8_000  # нижняя граница (для мелких монет), $
-EARLY_DELTA_SHARE = 0.04       # нужный прирост = эта доля суточного оборота (между границами)
+EARLY_MIN_PCT = 1.5            # рост цены не меньше, %
+EARLY_MIN_DELTA_USD = 50_000   # верхняя граница нужного прироста оборота, $
+EARLY_MIN_DELTA_FLOOR_USD = 8_000   # нижняя граница (для мелких монет), $
+EARLY_DELTA_SHARE = 0.04       # нужный прирост = эта доля суточного оборота
 EARLY_MIN_TURNOVER_USD = 200_000
 EARLY_COOLDOWN_MIN = 60
 
-# ---------- Открытый интерес и ставка финансирования (с биржи Gate) ----------
-GATE_ENABLED = True            # если Gate недоступен или монеты там нет, сообщения просто идут без этих строк
-GATE_URL = "https://api.gateio.ws/api/v4/futures/usdt/tickers"
+# ---------- Разгон (устойчивый рост на нарастающем обороте) ----------
+SURGE_ENABLED = True
+SURGE_WINDOW_MIN = 30
+SURGE_MIN_PCT = 4.0            # рост за окно не меньше, %
+SURGE_VOL_RATIO = 3.0          # оборот выше обычного не меньше, чем в N раз
+SURGE_NEAR_HIGH_PCT = 1.0      # цена не дальше от максимума окна, чем на столько, %
+SURGE_MIN_DELTA_USD = 200_000  # верхняя граница нужного прироста оборота, $
+SURGE_MIN_DELTA_FLOOR_USD = 20_000
+SURGE_DELTA_SHARE = 0.08
+SURGE_MIN_TURNOVER_USD = 200_000
+SURGE_COOLDOWN_MIN = 120
+SURGE_STEP_PCT = 8.0
+
+# ---------- Необычное движение именно для этой монеты ----------
+ANOMALY_ENABLED = True
+ANOMALY_MIN_PCT = 3.0          # движение за 15 минут не меньше, %
+ANOMALY_MULT = 10.0            # и больше обычного для монеты не меньше, чем в N раз
+ANOMALY_MIN_TURNOVER_USD = 200_000
+ANOMALY_COOLDOWN_MIN = 90
 
 # ---------- Пробой полки ----------
 SHELF_ENABLED = True
-SHELF_HOURS = 4                # сколько часов цена должна стоять в узком диапазоне
-SHELF_MIN_HISTORY_H = 3        # сколько часов истории нужно собрать, чтобы начать искать полки
-SHELF_MAX_RANGE_PCT = 3.0      # максимальная ширина полки (от низа до верха), проценты
-SHELF_BREAK_PCT = 2.0          # насколько выше верха полки должна выйти цена, проценты
-SHELF_VOL_RATIO = 3.0          # во сколько раз оборот выше обычного при пробое (0 - не проверять)
+SHELF_HOURS = 4
+SHELF_MIN_HISTORY_H = 3
+SHELF_MAX_RANGE_PCT = 3.0
+SHELF_BREAK_PCT = 2.0
+SHELF_VOL_RATIO = 3.0          # 0 - не проверять оборот
 SHELF_MIN_TURNOVER_USD = 200_000
 SHELF_COOLDOWN_MIN = 240
+
+# ---------- Данные биржи Gate: открытый интерес, ставка, цена ----------
+GATE_ENABLED = True
+GATE_URL = "https://api.gateio.ws/api/v4/futures/usdt/tickers"
+
+# ---------- Защита от дублей: одно событие - одно сообщение ----------
+QUIET_MIN = 20                 # после любого сигнала по монете другие виды молчат столько минут...
+QUIET_STEP_PCT = 8.0           # ...если цена не ушла дальше в ту же сторону на столько процентов
+
+# ---------- Журнал сигналов и сводка ----------
+JOURNAL_ENABLED = True
+DIGEST_HOUR_UTC = 18           # когда присылать итоги (18:00 по Гринвичу = 21:00 по Москве)
+
+# ---------- «Горячие монеты» ----------
+HOT_ENABLED = True
+HOT_EVERY_MIN = 30
+HOT_TOP = 7
+HOT_MIN_PCT = 1.5
+HOT_MIN_RATIO = 2.5
+HOT_MIN_TURNOVER_USD = 200_000
+HOT_MIN_COUNT = 2              # присылать, только если нашлось не меньше стольких монет
+
+# ---------- Частота опроса и хранение истории ----------
+POLL_SEC = 15
+RUN_SEC = 265
+FINE_MIN = 6                   # последние минуты хранятся подробно
+KEEP_MIN = 75                  # до этого срока - реже (~раз в 4,5 мин)
+KEEP_MAX_MIN = SHELF_HOURS * 60 + 20  # самое старое - ещё реже (~раз в 15 мин)
 # --------------------------------------
 
 URL = "https://fapi.bitunix.com/api/v1/futures/market/tickers"
 STATE_FILE = "state.json"
-# ---------- Частота опроса и хранение истории ----------
-POLL_SEC = 15                  # как часто опрашивать биржу внутри одного запуска
-RUN_SEC = 265                  # сколько секунд работает один запуск
-FINE_MIN = 6                   # последние минуты хранятся подробно (каждый опрос)
-KEEP_MIN = 75                  # дальше до этого срока хранится реже (~раз в 4,5 мин)
-KEEP_MAX_MIN = SHELF_HOURS * 60 + 20  # самое старое хранится ещё реже (~раз в 15 мин)
+LABELS = {
+    "РОСТ": "РОСТ", "ПАДЕНИЕ": "ПАДЕНИЕ", "РАННИЙ": "РАННИЙ СИГНАЛ",
+    "РАЗГОН": "РАЗГОН", "ПРОБОЙ": "ПРОБОЙ ПОЛКИ", "НЕОБЫЧНОЕ": "НЕОБЫЧНОЕ ДВИЖЕНИЕ",
+}
 
+
+# ======================= связь и хранилище =======================
 
 def send(text):
     token, chat = os.environ["TG_TOKEN"], os.environ["TG_CHAT"]
@@ -75,7 +125,7 @@ def fetch():
 
 
 def fetch_gate():
-    """Возвращает {символ: (открытый интерес в контрактах, ставка финансирования в долях)}."""
+    """{символ: (открытый интерес в контрактах, ставка финансирования в долях, последняя цена)}"""
     if not GATE_ENABLED:
         return {}
     try:
@@ -85,7 +135,8 @@ def fetch_gate():
         for x in r.json():
             sym = str(x.get("contract", "")).replace("_", "")
             try:
-                out[sym] = (float(x["total_size"]), float(x.get("funding_rate") or 0))
+                last = float(x["last"]) if x.get("last") else None
+                out[sym] = (float(x["total_size"]), float(x.get("funding_rate") or 0), last)
             except (KeyError, TypeError, ValueError):
                 continue
         return out
@@ -94,23 +145,43 @@ def fetch_gate():
         return {}
 
 
-def extra_lines(hist, now, oi, funding, minutes, ref=None):
-    """Строки про открытый интерес и ставку финансирования для сообщения."""
-    lines = []
-    ref = ref or reference(hist, now, minutes)
-    if oi and ref and len(ref) >= 4 and ref[3]:
-        lines.append(f"Открытый интерес (Gate) за {(now - ref[0]) / 60:.0f} мин: {(oi / ref[3] - 1) * 100:+.1f}%")
-    if funding is not None:
-        lines.append(f"Ставка финансирования (Gate): {funding * 100:+.3f}%")
-    return lines
-
-
 def load_state():
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
-            return json.load(f)
+            state = json.load(f)
     except Exception:
-        return {"hist": {}, "last": {}}
+        state = {}
+    state.setdefault("hist", {})
+    state.setdefault("last", {})
+    state.setdefault("journal", [])
+    state.setdefault("stats", {"day": {}, "all": {}})
+    state.setdefault("digest_day", "")
+    state.setdefault("hot_ts", 0)
+    return state
+
+
+def save_state(state):
+    state["hist"] = {k: v for k, v in state["hist"].items() if v}
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, separators=(",", ":"))
+
+
+# ======================= история цен =======================
+
+def thin(entries, gap_sec):
+    out, last = [], None
+    for h in entries:
+        if last is None or h[0] - last >= gap_sec:
+            out.append(h)
+            last = h[0]
+    return out
+
+
+def prune(hist, now):
+    fine = [h for h in hist if h[0] >= now - FINE_MIN * 60]
+    mid = [h for h in hist if now - KEEP_MIN * 60 <= h[0] < now - FINE_MIN * 60]
+    old = [h for h in hist if now - KEEP_MAX_MIN * 60 <= h[0] < now - KEEP_MIN * 60]
+    return thin(old, 14 * 60) + thin(mid, 270) + fine
 
 
 def reference(hist, now, minutes):
@@ -127,21 +198,23 @@ def reference(hist, now, minutes):
     return found
 
 
-def thin(entries, gap_sec):
-    out, last = [], None
-    for h in entries:
-        if last is None or h[0] - last >= gap_sec:
-            out.append(h)
-            last = h[0]
-    return out
-
-
-def prune(hist, now):
-    """Свежие записи хранит подробно, более старые прореживает."""
-    fine = [h for h in hist if h[0] >= now - FINE_MIN * 60]
-    mid = [h for h in hist if now - KEEP_MIN * 60 <= h[0] < now - FINE_MIN * 60]
-    old = [h for h in hist if now - KEEP_MAX_MIN * 60 <= h[0] < now - KEEP_MIN * 60]
-    return thin(old, 14 * 60) + thin(mid, 270) + fine
+def typical_move(hist, now):
+    """Обычное изменение цены этой монеты за 15 минут, % (медиана за последние часы)."""
+    pts = [h for h in hist if h[0] <= now - 15 * 60]
+    if len(pts) < 8:
+        return None
+    times = [h[0] for h in hist]
+    vals = []
+    for h in pts:
+        j = bisect.bisect_right(times, h[0] - 900) - 1
+        if j < 0:
+            continue
+        base = hist[j]
+        if base[1] > 0 and h[0] - base[0] <= 1800:
+            vals.append(abs(h[1] / base[1] - 1) * 100)
+    if len(vals) < 6:
+        return None
+    return max(median(vals), 0.2)
 
 
 def cooled_down(state, key, now, price, direction, cooldown_min, step_pct):
@@ -153,8 +226,120 @@ def cooled_down(state, key, now, price, direction, cooldown_min, step_pct):
     return age_min >= cooldown_min or (prev[2] == direction and moved >= step_pct)
 
 
-def normal_check(state, sym, now, price, turnover, hist, oi, funding):
-    """Возвращает True, если условие основного сигнала выполнено."""
+# ======================= дополнительные строки сообщений =======================
+
+def extra_lines(hist, now, price, ctx, minutes, ref=None):
+    oi, funding, glast = ctx
+    lines = []
+    ref = ref or reference(hist, now, minutes)
+    if ref:
+        age = (now - ref[0]) / 60
+        if oi and len(ref) > 3 and ref[3]:
+            lines.append(f"Открытый интерес (Gate) за {age:.0f} мин: {(oi / ref[3] - 1) * 100:+.1f}%")
+        if glast and len(ref) > 4 and ref[4]:
+            lines.append(f"Цена на Gate за {age:.0f} мин: {(glast / ref[4] - 1) * 100:+.1f}%")
+    if funding is not None:
+        lines.append(f"Ставка финансирования (Gate): {funding * 100:+.3f}%")
+    ref15 = reference(hist, now, 15)
+    if ref15 and ref15[1] > 0:
+        ch = (price / ref15[1] - 1) * 100
+        typ = typical_move(hist, now)
+        if typ is not None and abs(ch) >= 1:
+            lines.append(f"Движение в {abs(ch) / typ:.0f} раз больше обычного для монеты (обычно ±{typ:.1f}% за 15 мин)")
+    return lines
+
+
+# ======================= журнал сигналов =======================
+
+def log_signal(state, sym, kind, direction, now, price):
+    if JOURNAL_ENABLED:
+        state["journal"].append({"s": sym, "k": kind, "d": direction, "t": int(now), "p": price,
+                                 "mx": 0.0, "mn": 0.0, "r15": None, "r30": None, "r60": None})
+
+
+def _add_stats(bucket, rec):
+    b = bucket.setdefault(rec["k"], {"n": 0, "w30": 0, "s30": 0.0, "mx": 0.0, "mn": 0.0})
+    b["n"] += 1
+    b["mx"] += rec["mx"]
+    b["mn"] += rec["mn"]
+    if rec.get("r30") is not None:
+        b["s30"] += rec["r30"]
+        b["w30"] += 1 if rec["r30"] > 0 else 0
+
+
+def update_journal(state, prices, now):
+    keep = []
+    for rec in state["journal"]:
+        age = (now - rec["t"]) / 60
+        p = prices.get(rec["s"])
+        if p:
+            mv = (p / rec["p"] - 1) * 100 * rec["d"]
+            rec["mx"] = max(rec["mx"], mv)
+            rec["mn"] = min(rec["mn"], mv)
+            for m in (15, 30, 60):
+                if age >= m and rec.get("r%d" % m) is None:
+                    rec["r%d" % m] = round(mv, 2)
+        if rec.get("r60") is not None or age > 180:
+            for scope in ("day", "all"):
+                _add_stats(state["stats"].setdefault(scope, {}), rec)
+        else:
+            keep.append(rec)
+    state["journal"] = keep
+
+
+def stats_text(bucket):
+    lines = []
+    for kind in LABELS:
+        b = bucket.get(kind)
+        if not b or not b["n"]:
+            continue
+        n = b["n"]
+        w = f"{b['w30'] / n * 100:.0f}%"
+        lines.append(f"{LABELS[kind]}: {n} сигн.; через 30 мин цена в сторону сигнала в {w} случаев "
+                     f"(в среднем {b['s30'] / n:+.1f}%); за час лучший ход {b['mx'] / n:+.1f}%, худший откат {b['mn'] / n:+.1f}%")
+    return lines
+
+
+def maybe_digest(state, now):
+    if not JOURNAL_ENABLED:
+        return
+    g = time.gmtime(now)
+    today = time.strftime("%Y-%m-%d", g)
+    if not state["digest_day"]:
+        # первый запуск: если время сводки сегодня уже прошло, ждём завтрашнего
+        state["digest_day"] = today if g.tm_hour >= DIGEST_HOUR_UTC else "ждём"
+        return
+    if g.tm_hour < DIGEST_HOUR_UTC or state["digest_day"] == today:
+        return
+    state["digest_day"] = today
+    day = stats_text(state["stats"].get("day", {}))
+    text = ["📊 ИТОГИ СУТОК: как сработали сигналы"]
+    text += day if day else ["Сигналов с оценкой за сутки не было."]
+    allt = stats_text(state["stats"].get("all", {}))
+    if allt:
+        text += ["", "За всё время наблюдений:"] + allt
+    text.append("")
+    text.append("Точка отсчёта - цена в момент сигнала. Комиссии и проскальзывание не учтены.")
+    send("\n".join(text))
+    state["stats"]["day"] = {}
+
+
+# ======================= сигналы =======================
+
+def announce(state, key, sym, kind, direction, now, price, lines, cooldown_min, step_pct):
+    """Отправляет сообщение, если нет недавних сигналов по этой монете. Возвращает True всегда."""
+    if not cooled_down(state, key, now, price, direction, cooldown_min, step_pct):
+        return True
+    if not cooled_down(state, "Q:" + sym, now, price, direction, QUIET_MIN, QUIET_STEP_PCT):
+        return True
+    state["last"][key] = [int(now), price, direction]
+    state["last"]["Q:" + sym] = [int(now), price, direction]
+    send("\n".join(lines))
+    log_signal(state, sym, kind, direction, now, price)
+    return True
+
+
+def normal_check(state, sym, now, price, turnover, hist, ctx):
     if turnover < MIN_TURNOVER_USD:
         return False
     hits = []
@@ -171,54 +356,18 @@ def normal_check(state, sym, now, price, turnover, hist, oi, funding):
     direction = 1 if hits[0][1] > 0 else -1
     if not cooled_down(state, sym, now, price, direction, COOLDOWN_MIN, STEP_PCT):
         return True
-    state["last"][sym] = [int(now), price, direction]
 
     arrow = "🟢 РОСТ" if direction > 0 else "🔴 ПАДЕНИЕ"
     lines = [f"{arrow}  {sym}", f"Цена: {price}"]
     for age, change in hits:
         lines.append(f"За {age:.0f} мин: {change:+.1f}%")
     lines.append(f"Оборот за сутки: {turnover/1e6:.1f} млн $")
-    lines += extra_lines(hist, now, oi, funding, 5)
-    send("\n".join(lines))
-    return True
+    lines += extra_lines(hist, now, price, ctx, 5)
+    return announce(state, sym, sym, "РОСТ" if direction > 0 else "ПАДЕНИЕ", direction, now, price,
+                    lines, COOLDOWN_MIN, STEP_PCT)
 
 
-def early_check(state, sym, now, price, turnover, hist, oi, funding):
-    """Резкий рост оборота вместе с началом роста цены."""
-    if not EARLY_ENABLED or turnover < EARLY_MIN_TURNOVER_USD:
-        return
-    ref = reference(hist, now, EARLY_WINDOW_MIN)
-    if not ref or len(ref) < 3 or ref[1] <= 0:
-        return
-    dt = now - ref[0]
-    delta = turnover - ref[2]                 # прирост суточного оборота за период
-    expected = turnover / 86400 * dt          # сколько в среднем набегает за такое время
-    need = min(EARLY_MIN_DELTA_USD, max(EARLY_MIN_DELTA_FLOOR_USD, EARLY_DELTA_SHARE * turnover))
-    if expected <= 0 or delta < need:
-        return
-    ratio = (delta + expected) / expected
-    change = (price / ref[1] - 1) * 100
-    if ratio < EARLY_VOL_RATIO or change < EARLY_MIN_PCT:
-        return
-
-    key = "E:" + sym
-    if not cooled_down(state, key, now, price, 1, EARLY_COOLDOWN_MIN, STEP_PCT):
-        return
-    state["last"][key] = [int(now), price, 1]
-
-    lines = [
-        f"⚡ РАННИЙ СИГНАЛ  {sym}",
-        f"Цена: {price}",
-        f"За {dt/60:.0f} мин: {change:+.1f}%",
-        f"Оборот за этот период примерно в {ratio:.0f} раз выше обычного",
-        f"Оборот за сутки: {turnover/1e6:.1f} млн $",
-    ]
-    lines += extra_lines(hist, now, oi, funding, EARLY_WINDOW_MIN, ref)
-    send("\n".join(lines))
-
-
-def shelf_check(state, sym, now, price, turnover, hist, oi, funding):
-    """Пробой полки. Возвращает True, если сообщение отправлено."""
+def shelf_check(state, sym, now, price, turnover, hist, ctx):
     if not SHELF_ENABLED or turnover < SHELF_MIN_TURNOVER_USD:
         return False
     window = [h for h in hist if now - SHELF_HOURS * 3600 <= h[0] <= now - EARLY_WINDOW_MIN * 60]
@@ -235,8 +384,7 @@ def shelf_check(state, sym, now, price, turnover, hist, oi, funding):
     ratio = None
     ref = reference(hist, now, EARLY_WINDOW_MIN)
     if ref and len(ref) >= 3:
-        dt = now - ref[0]
-        expected = turnover / 86400 * dt
+        expected = turnover / 86400 * (now - ref[0])
         if expected > 0:
             ratio = (turnover - ref[2] + expected) / expected
     if SHELF_VOL_RATIO > 0 and (ratio is None or ratio < SHELF_VOL_RATIO):
@@ -245,7 +393,6 @@ def shelf_check(state, sym, now, price, turnover, hist, oi, funding):
     key = "S:" + sym
     if not cooled_down(state, key, now, price, 1, SHELF_COOLDOWN_MIN, STEP_PCT):
         return True
-    state["last"][key] = [int(now), price, 1]
 
     hours = (now - window[0][0]) / 3600
     lines = [
@@ -257,25 +404,163 @@ def shelf_check(state, sym, now, price, turnover, hist, oi, funding):
     if ratio is not None:
         lines.append(f"Оборот сейчас примерно в {ratio:.0f} раз выше обычного")
     lines.append(f"Оборот за сутки: {turnover/1e6:.1f} млн $")
-    lines += extra_lines(hist, now, oi, funding, 5)
-    send("\n".join(lines))
-    return True
+    lines += extra_lines(hist, now, price, ctx, 5)
+    return announce(state, key, sym, "ПРОБОЙ", 1, now, price, lines, SHELF_COOLDOWN_MIN, STEP_PCT)
 
 
-def check(state, sym, now, price, turnover, oi=None, funding=None):
+def surge_check(state, sym, now, price, turnover, hist, ctx):
+    """Устойчивый рост за 30 минут на повышенном обороте, цена у максимума."""
+    if not SURGE_ENABLED or turnover < SURGE_MIN_TURNOVER_USD:
+        return False
+    ref = reference(hist, now, SURGE_WINDOW_MIN)
+    if not ref or len(ref) < 3 or ref[1] <= 0:
+        return False
+    change = (price / ref[1] - 1) * 100
+    if change < SURGE_MIN_PCT:
+        return False
+    dt = now - ref[0]
+    delta = turnover - ref[2]
+    expected = turnover / 86400 * dt
+    need = min(SURGE_MIN_DELTA_USD, max(SURGE_MIN_DELTA_FLOOR_USD, SURGE_DELTA_SHARE * turnover))
+    if expected <= 0 or delta < need:
+        return False
+    ratio = (delta + expected) / expected
+    if ratio < SURGE_VOL_RATIO:
+        return False
+    top = max(h[1] for h in hist if h[0] >= ref[0])
+    if price < top * (1 - SURGE_NEAR_HIGH_PCT / 100):
+        return False
+
+    key = "G:" + sym
+    if not cooled_down(state, key, now, price, 1, SURGE_COOLDOWN_MIN, SURGE_STEP_PCT):
+        return True
+
+    lines = [
+        f"📈 РАЗГОН  {sym}",
+        f"Цена: {price}",
+        f"За {dt/60:.0f} мин: {change:+.1f}% (цена у максимума)",
+        f"Оборот за этот период примерно в {ratio:.0f} раз выше обычного",
+        f"Оборот за сутки: {turnover/1e6:.1f} млн $",
+    ]
+    lines += extra_lines(hist, now, price, ctx, SURGE_WINDOW_MIN, ref)
+    return announce(state, key, sym, "РАЗГОН", 1, now, price, lines, SURGE_COOLDOWN_MIN, SURGE_STEP_PCT)
+
+
+def anomaly_check(state, sym, now, price, turnover, hist, ctx):
+    """Движение за 15 минут намного больше обычного для этой монеты."""
+    if not ANOMALY_ENABLED or turnover < ANOMALY_MIN_TURNOVER_USD:
+        return False
+    ref = reference(hist, now, 15)
+    if not ref or ref[1] <= 0:
+        return False
+    change = (price / ref[1] - 1) * 100
+    if abs(change) < ANOMALY_MIN_PCT or (change < 0 and not ALERT_DOWN):
+        return False
+    typ = typical_move(hist, now)
+    if typ is None or abs(change) / typ < ANOMALY_MULT:
+        return False
+
+    direction = 1 if change > 0 else -1
+    key = "A:" + sym
+    if not cooled_down(state, key, now, price, direction, ANOMALY_COOLDOWN_MIN, STEP_PCT):
+        return True
+
+    lines = [
+        f"🟡 НЕОБЫЧНОЕ ДВИЖЕНИЕ  {sym}",
+        f"Цена: {price}",
+        f"За {(now - ref[0]) / 60:.0f} мин: {change:+.1f}% (обычно ±{typ:.1f}%)",
+        f"Оборот за сутки: {turnover/1e6:.1f} млн $",
+    ]
+    lines += extra_lines(hist, now, price, ctx, 15, ref)
+    return announce(state, key, sym, "НЕОБЫЧНОЕ", direction, now, price, lines, ANOMALY_COOLDOWN_MIN, STEP_PCT)
+
+
+def early_check(state, sym, now, price, turnover, hist, ctx):
+    if not EARLY_ENABLED or turnover < EARLY_MIN_TURNOVER_USD:
+        return False
+    ref = reference(hist, now, EARLY_WINDOW_MIN)
+    if not ref or len(ref) < 3 or ref[1] <= 0:
+        return False
+    dt = now - ref[0]
+    delta = turnover - ref[2]
+    expected = turnover / 86400 * dt
+    need = min(EARLY_MIN_DELTA_USD, max(EARLY_MIN_DELTA_FLOOR_USD, EARLY_DELTA_SHARE * turnover))
+    if expected <= 0 or delta < need:
+        return False
+    ratio = (delta + expected) / expected
+    change = (price / ref[1] - 1) * 100
+    if ratio < EARLY_VOL_RATIO or change < EARLY_MIN_PCT:
+        return False
+
+    key = "E:" + sym
+    if not cooled_down(state, key, now, price, 1, EARLY_COOLDOWN_MIN, STEP_PCT):
+        return True
+
+    lines = [
+        f"⚡ РАННИЙ СИГНАЛ  {sym}",
+        f"Цена: {price}",
+        f"За {dt/60:.0f} мин: {change:+.1f}%",
+        f"Оборот за этот период примерно в {ratio:.0f} раз выше обычного",
+        f"Оборот за сутки: {turnover/1e6:.1f} млн $",
+    ]
+    lines += extra_lines(hist, now, price, ctx, EARLY_WINDOW_MIN, ref)
+    return announce(state, key, sym, "РАННИЙ", 1, now, price, lines, EARLY_COOLDOWN_MIN, STEP_PCT)
+
+
+def check(state, sym, now, price, turnover, g=None):
+    oi, funding, glast = g if g else (None, None, None)
     hist = state["hist"].setdefault(sym, [])
-    hist.append([int(now), price, int(turnover), oi])
-    state["hist"][sym] = hist = prune(hist, now)
+    hist.append([int(now), price, int(turnover), oi, glast])
+    hist = state["hist"][sym] = prune(hist, now)
+    ctx = (oi, funding, glast)
+    # первый сработавший вид сигнала за опрос; ранний - последним
+    for detector in (normal_check, shelf_check, surge_check, anomaly_check, early_check):
+        if detector(state, sym, now, price, turnover, hist, ctx):
+            return
 
-    if normal_check(state, sym, now, price, turnover, hist, oi, funding):
-        return
-    if shelf_check(state, sym, now, price, turnover, hist, oi, funding):
-        return
-    early_check(state, sym, now, price, turnover, hist, oi, funding)
 
+# ======================= «горячие монеты» =======================
+
+def hot_digest(state, now):
+    if not HOT_ENABLED:
+        return
+    if not state["hot_ts"]:
+        state["hot_ts"] = now
+        return
+    if now - state["hot_ts"] < HOT_EVERY_MIN * 60:
+        return
+    state["hot_ts"] = now
+    rows = []
+    for sym, hist in state["hist"].items():
+        if not hist or len(hist[-1]) < 3:
+            continue
+        cur = hist[-1]
+        if cur[2] < HOT_MIN_TURNOVER_USD:
+            continue
+        ref = reference(hist, now, 15)
+        if not ref or len(ref) < 3 or ref[1] <= 0:
+            continue
+        expected = cur[2] / 86400 * (now - ref[0])
+        if expected <= 0:
+            continue
+        ratio = (cur[2] - ref[2] + expected) / expected
+        change = (cur[1] / ref[1] - 1) * 100
+        if abs(change) >= HOT_MIN_PCT and ratio >= HOT_MIN_RATIO:
+            rows.append((abs(change) * min(ratio, 50) ** 0.5, sym, change, ratio))
+    if len(rows) < HOT_MIN_COUNT:
+        return
+    rows.sort(reverse=True)
+    lines = ["🔥 ГОРЯЧИЕ МОНЕТЫ (за 15 минут)"]
+    for _, sym, change, ratio in rows[:HOT_TOP]:
+        lines.append(f"{sym}: {change:+.1f}%, оборот ×{ratio:.0f}")
+    send("\n".join(lines))
+
+
+# ======================= основной цикл =======================
 
 def process(state, data, now, gate=None):
     gate = gate or {}
+    prices = {}
     for x in data:
         sym = x.get("symbol", "")
         if not sym.endswith("USDT"):
@@ -285,14 +570,11 @@ def process(state, data, now, gate=None):
             turnover = float(x.get("quoteVol") or 0)
         except (TypeError, ValueError):
             continue
-        oi, funding = gate.get(sym, (None, None))
-        check(state, sym, now, price, turnover, oi, funding)
-
-
-def save_state(state):
-    state["hist"] = {k: v for k, v in state["hist"].items() if v}
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, separators=(",", ":"))
+        prices[sym] = price
+        check(state, sym, now, price, turnover, gate.get(sym))
+    update_journal(state, prices, now)
+    maybe_digest(state, now)
+    hot_digest(state, now)
 
 
 def main():
