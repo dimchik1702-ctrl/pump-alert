@@ -13,11 +13,32 @@
 """
 import bisect
 import json
+import math
 import os
 import time
 from statistics import median
 
 import requests
+
+# ---------- Что присылать, а что только записывать ----------
+# Виды сигналов из этого списка приходят в Telegram. Остальные работают "тихо":
+# их результаты записываются и попадают в итоги суток, но сообщений нет.
+SEND_KINDS = {"СТАРТ", "РАННИЙ", "ПРОБОЙ"}
+# Другие виды: "РОСТ", "ПАДЕНИЕ", "РАЗГОН", "НЕОБЫЧНОЕ"
+MAX_MSG_PER_HOUR = 15          # потолок сообщений в час (сверх этого - только запись)
+
+# ---------- Быстрый сигнал СТАРТ (ловит начало движения) ----------
+START_ENABLED = True
+# (окно в минутах, минимальное движение %, во сколько раз оборот выше обычного)
+START_WINDOWS = [(1, 1.0, 8.0), (5, 2.0, 5.0)]
+START_Z = 6.0                  # движение сильнее обычного для монеты не меньше, чем в N раз
+START_MIN_TURNOVER_USD = 200_000
+START_DELTA_FLOOR_USD = 4_000  # нужный прирост оборота: доля суточного, но между границами
+START_DELTA_SHARE = 0.012
+START_DELTA_CAP_USD = 25_000
+START_COOLDOWN_MIN = 45
+VOL_ALPHA = 0.003              # скорость обновления "обычной" волатильности монеты
+VOL_WARMUP_POLLS = 120         # опросов для начала работы (~30 минут)
 
 # ---------- Основные сигналы ----------
 WINDOWS = {5: 5.0, 15: 8.0, 60: 15.0}  # окно в минутах -> порог изменения, %
@@ -80,7 +101,7 @@ JOURNAL_ENABLED = True
 DIGEST_HOUR_UTC = 18           # когда присылать итоги (18:00 по Гринвичу = 21:00 по Москве)
 
 # ---------- «Горячие монеты» ----------
-HOT_ENABLED = True
+HOT_ENABLED = False
 HOT_EVERY_MIN = 30
 HOT_TOP = 7
 HOT_MIN_PCT = 1.5
@@ -101,6 +122,7 @@ STATE_FILE = "state.json"
 LABELS = {
     "РОСТ": "РОСТ", "ПАДЕНИЕ": "ПАДЕНИЕ", "РАННИЙ": "РАННИЙ СИГНАЛ",
     "РАЗГОН": "РАЗГОН", "ПРОБОЙ": "ПРОБОЙ ПОЛКИ", "НЕОБЫЧНОЕ": "НЕОБЫЧНОЕ ДВИЖЕНИЕ",
+    "СТАРТ": "СТАРТ",
 }
 
 
@@ -157,6 +179,8 @@ def load_state():
     state.setdefault("stats", {"day": {}, "all": {}})
     state.setdefault("digest_day", "")
     state.setdefault("hot_ts", 0)
+    state.setdefault("vol", {})
+    state.setdefault("sent_ts", [])
     return state
 
 
@@ -251,15 +275,26 @@ def extra_lines(hist, now, price, ctx, minutes, ref=None):
 
 # ======================= журнал сигналов =======================
 
-def log_signal(state, sym, kind, direction, now, price):
+def log_signal(state, sym, kind, direction, now, price, pre=None):
     if JOURNAL_ENABLED:
-        state["journal"].append({"s": sym, "k": kind, "d": direction, "t": int(now), "p": price,
+        state["journal"].append({"s": sym, "k": kind, "d": direction, "t": int(now), "p": price, "pre": pre,
                                  "mx": 0.0, "mn": 0.0, "r15": None, "r30": None, "r60": None})
 
 
+def pre_move(state, sym, now, price, direction):
+    """Сколько цена уже прошла в сторону сигнала за последние 5 минут (мера опоздания)."""
+    ref = reference(state["hist"].get(sym) or [], now, 5)
+    if ref and ref[1] > 0:
+        return round((price / ref[1] - 1) * 100 * direction, 2)
+    return None
+
+
 def _add_stats(bucket, rec):
-    b = bucket.setdefault(rec["k"], {"n": 0, "w30": 0, "s30": 0.0, "mx": 0.0, "mn": 0.0})
+    b = bucket.setdefault(rec["k"], {"n": 0, "w30": 0, "s30": 0.0, "mx": 0.0, "mn": 0.0, "pre": 0.0, "pn": 0})
     b["n"] += 1
+    if rec.get("pre") is not None:
+        b["pre"] += rec["pre"]
+        b["pn"] += 1
     b["mx"] += rec["mx"]
     b["mn"] += rec["mn"]
     if rec.get("r30") is not None:
@@ -295,8 +330,10 @@ def stats_text(bucket):
             continue
         n = b["n"]
         w = f"{b['w30'] / n * 100:.0f}%"
-        lines.append(f"{LABELS[kind]}: {n} сигн.; через 30 мин цена в сторону сигнала в {w} случаев "
-                     f"(в среднем {b['s30'] / n:+.1f}%); за час лучший ход {b['mx'] / n:+.1f}%, худший откат {b['mn'] / n:+.1f}%")
+        quiet = "" if kind in SEND_KINDS else " (тихо, без сообщений)"
+        late = f"; к сигналу цена уже прошла {b['pre'] / b['pn']:+.1f}% за 5 мин" if b.get("pn") else ""
+        lines.append(f"{LABELS[kind]}{quiet}: {n} сигн.; через 30 мин цена в сторону сигнала в {w} случаев "
+                     f"(в среднем {b['s30'] / n:+.1f}%); за час лучший ход {b['mx'] / n:+.1f}%, худший откат {b['mn'] / n:+.1f}%{late}")
     return lines
 
 
@@ -327,16 +364,66 @@ def maybe_digest(state, now):
 # ======================= сигналы =======================
 
 def announce(state, key, sym, kind, direction, now, price, lines, cooldown_min, step_pct):
-    """Отправляет сообщение, если нет недавних сигналов по этой монете. Возвращает True всегда."""
+    """Отправляет сообщение (или только записывает сигнал в журнал). Возвращает True всегда."""
     if not cooled_down(state, key, now, price, direction, cooldown_min, step_pct):
         return True
-    if not cooled_down(state, "Q:" + sym, now, price, direction, QUIET_MIN, QUIET_STEP_PCT):
-        return True
+    pre = pre_move(state, sym, now, price, direction)
     state["last"][key] = [int(now), price, direction]
+    recent = [t for t in state["sent_ts"] if t > now - 3600]
+    state["sent_ts"] = recent
+    quiet_now = not cooled_down(state, "Q:" + sym, now, price, direction, QUIET_MIN, QUIET_STEP_PCT)
+    if kind not in SEND_KINDS or quiet_now or len(recent) >= MAX_MSG_PER_HOUR:
+        log_signal(state, sym, kind, direction, now, price, pre)
+        return True
     state["last"]["Q:" + sym] = [int(now), price, direction]
+    state["sent_ts"].append(int(now))
     send("\n".join(lines))
-    log_signal(state, sym, kind, direction, now, price)
+    log_signal(state, sym, kind, direction, now, price, pre)
     return True
+
+
+def start_check(state, sym, now, price, turnover, hist, ctx):
+    """Начало движения: резкий сдвиг цены, необычный именно для этой монеты, на всплеске оборота."""
+    if not START_ENABLED or turnover < START_MIN_TURNOVER_USD:
+        return False
+    v = state["vol"].get(sym)
+    if not v or v[1] < VOL_WARMUP_POLLS:
+        return False
+    for minutes, min_pct, min_ratio in START_WINDOWS:
+        ref = reference(hist, now, minutes)
+        if not ref or len(ref) < 3 or ref[1] <= 0:
+            continue
+        dt = now - ref[0]
+        if dt > minutes * 60 * 1.6:
+            continue
+        change = (price / ref[1] - 1) * 100
+        if abs(change) < min_pct or (change < 0 and not ALERT_DOWN):
+            continue
+        typical = v[0] * math.sqrt(4 * minutes) * 100 + 0.05
+        z = abs(change) / typical
+        if z < START_Z:
+            continue
+        delta = turnover - ref[2]
+        expected = turnover / 86400 * dt
+        need = min(START_DELTA_CAP_USD, max(START_DELTA_FLOOR_USD, START_DELTA_SHARE * turnover))
+        if expected <= 0 or delta < need:
+            continue
+        ratio = (delta + expected) / expected
+        if ratio < min_ratio:
+            continue
+
+        direction = 1 if change > 0 else -1
+        span = f"{dt:.0f} сек" if minutes == 1 else f"{dt / 60:.0f} мин"
+        lines = [
+            ("🟢 СТАРТ РОСТА  " if direction > 0 else "🔴 СТАРТ ПАДЕНИЯ  ") + sym,
+            f"Цена: {price} (была {ref[1]} {span} назад)",
+            f"За {span}: {change:+.1f}%, в {z:.0f} раз сильнее обычного для монеты",
+            f"Оборот за это время примерно в {ratio:.0f} раз выше обычного",
+            f"Оборот за сутки: {turnover/1e6:.1f} млн $",
+        ]
+        lines += extra_lines(hist, now, price, ctx, minutes, ref)
+        return announce(state, "T:" + sym, sym, "СТАРТ", direction, now, price, lines, START_COOLDOWN_MIN, STEP_PCT)
+    return False
 
 
 def normal_check(state, sym, now, price, turnover, hist, ctx):
@@ -507,16 +594,35 @@ def early_check(state, sym, now, price, turnover, hist, ctx):
     return announce(state, key, sym, "РАННИЙ", 1, now, price, lines, EARLY_COOLDOWN_MIN, STEP_PCT)
 
 
+def update_volatility(state, sym, now, price, hist):
+    """Скользящая оценка обычного изменения цены монеты за 15 секунд."""
+    if not hist or price <= 0:
+        return
+    prev = hist[-1]
+    gap = now - prev[0]
+    if prev[1] <= 0 or not 5 <= gap <= 120:
+        return
+    r = abs(price / prev[1] - 1) / math.sqrt(gap / POLL_SEC)
+    v = state["vol"].get(sym)
+    if v is None:
+        state["vol"][sym] = [round(r, 8), 1]
+        return
+    if v[1] >= 20:
+        r = min(r, 5 * v[0])          # сам рывок не должен раздувать "обычное"
+    alpha = max(VOL_ALPHA, 1.0 / (v[1] + 1))
+    state["vol"][sym] = [round(v[0] + alpha * (r - v[0]), 8), v[1] + 1]
+
+
 def check(state, sym, now, price, turnover, g=None):
     oi, funding, glast = g if g else (None, None, None)
     hist = state["hist"].setdefault(sym, [])
+    update_volatility(state, sym, now, price, hist)
     hist.append([int(now), price, int(turnover), oi, glast])
     hist = state["hist"][sym] = prune(hist, now)
     ctx = (oi, funding, glast)
-    # первый сработавший вид сигнала за опрос; ранний - последним
-    for detector in (normal_check, shelf_check, surge_check, anomaly_check, early_check):
-        if detector(state, sym, now, price, turnover, hist, ctx):
-            return
+    # все виды проверяются независимо; защита от дублей - в announce()
+    for detector in (start_check, early_check, shelf_check, surge_check, anomaly_check, normal_check):
+        detector(state, sym, now, price, turnover, hist, ctx)
 
 
 # ======================= «горячие монеты» =======================
