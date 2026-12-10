@@ -167,6 +167,9 @@ def fetch_gate():
         return {}
 
 
+STAT_DEFAULTS = {"n": 0, "w30": 0, "s30": 0.0, "mx": 0.0, "mn": 0.0, "pre": 0.0, "pn": 0}
+
+
 def load_state():
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
@@ -181,6 +184,10 @@ def load_state():
     state.setdefault("hot_ts", 0)
     state.setdefault("vol", {})
     state.setdefault("sent_ts", [])
+    for scope in state["stats"].values():
+        for b in scope.values():
+            for k, d in STAT_DEFAULTS.items():
+                b.setdefault(k, d)
     return state
 
 
@@ -290,7 +297,9 @@ def pre_move(state, sym, now, price, direction):
 
 
 def _add_stats(bucket, rec):
-    b = bucket.setdefault(rec["k"], {"n": 0, "w30": 0, "s30": 0.0, "mx": 0.0, "mn": 0.0, "pre": 0.0, "pn": 0})
+    b = bucket.setdefault(rec["k"], {})
+    for k, d in STAT_DEFAULTS.items():
+        b.setdefault(k, d)
     b["n"] += 1
     if rec.get("pre") is not None:
         b["pre"] += rec["pre"]
@@ -678,9 +687,14 @@ def process(state, data, now, gate=None):
             continue
         prices[sym] = price
         check(state, sym, now, price, turnover, gate.get(sym))
-    update_journal(state, prices, now)
-    maybe_digest(state, now)
-    hot_digest(state, now)
+    for step in (update_journal, maybe_digest, hot_digest):
+        try:
+            if step is update_journal:
+                step(state, prices, now)
+            else:
+                step(state, now)
+        except Exception as e:
+            print("Ошибка в служебном шаге", step.__name__, ":", repr(e))
 
 
 def main():
