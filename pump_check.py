@@ -12,6 +12,8 @@
 Кроме того: итоги качества сигналов раз в сутки и список «горячих монет».
 """
 import bisect
+import csv
+import io
 import json
 import math
 import os
@@ -96,6 +98,12 @@ GATE_URL = "https://api.gateio.ws/api/v4/futures/usdt/tickers"
 QUIET_MIN = 20                 # после любого сигнала по монете другие виды молчат столько минут...
 QUIET_STEP_PCT = 8.0           # ...если цена не ушла дальше в ту же сторону на столько процентов
 
+# ---------- Рекомендация "лонг или шорт и на сколько" (по собственной статистике бота) ----------
+REC_ENABLED = True
+REC_MIN_N = 30                 # сколько завершённых сигналов этого вида нужно для рекомендации
+REC_MIN_T = 2.5                # насколько уверенным должно быть преимущество (t-статистика)
+REC_COST_PCT = 0.4             # предполагаемые издержки сделки (комиссии + проскальзывание), %
+
 # ---------- Журнал сигналов и сводка ----------
 JOURNAL_ENABLED = True
 DIGEST_HOUR_UTC = 18           # когда присылать итоги (18:00 по Гринвичу = 21:00 по Москве)
@@ -138,6 +146,18 @@ def send(text):
         )
     except Exception as e:
         print("Ошибка отправки:", e)
+
+
+def send_document(name, data, caption=""):
+    token, chat = os.environ["TG_TOKEN"], os.environ["TG_CHAT"]
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{token}/sendDocument",
+                          data={"chat_id": chat, "caption": caption},
+                          files={"document": (name, data)}, timeout=40)
+        return r.ok
+    except Exception as e:
+        print("Ошибка отправки файла:", e)
+        return False
 
 
 def fetch():
@@ -183,6 +203,8 @@ def load_state():
     state.setdefault("digest_day", "")
     state.setdefault("hot_ts", 0)
     state.setdefault("vol", {})
+    state.setdefault("done", [])
+    state.setdefault("rec", {})
     state.setdefault("sent_ts", [])
     for scope in state["stats"].values():
         for b in scope.values():
@@ -282,9 +304,14 @@ def extra_lines(hist, now, price, ctx, minutes, ref=None):
 
 # ======================= журнал сигналов =======================
 
-def log_signal(state, sym, kind, direction, now, price, pre=None):
+CHECKPOINTS = (1, 2, 5, 10, 15, 30, 60)   # через сколько минут после сигнала фиксируем цену
+DONE_LIMIT = 6000                          # сколько завершённых сигналов хранить для выгрузки
+
+
+def log_signal(state, sym, kind, direction, now, price, pre=None, turnover=None, sent=False):
     if JOURNAL_ENABLED:
         state["journal"].append({"s": sym, "k": kind, "d": direction, "t": int(now), "p": price, "pre": pre,
+                                 "to": turnover, "sent": 1 if sent else 0, "path": {},
                                  "mx": 0.0, "mn": 0.0, "r15": None, "r30": None, "r60": None})
 
 
@@ -311,6 +338,51 @@ def _add_stats(bucket, rec):
         b["w30"] += 1 if rec["r30"] > 0 else 0
 
 
+def _add_rec(state, rec):
+    """Накопление: для вида сигнала и направления - число, сумма, сумма квадратов, плюсы по каждому сроку."""
+    b = state["rec"].setdefault(f"{rec['k']}|{rec['d']}", {})
+    for m in CHECKPOINTS:
+        v = (rec.get("path") or {}).get(str(m))
+        if v is None:
+            continue
+        c = b.setdefault(str(m), [0, 0.0, 0.0, 0])
+        c[0] += 1
+        c[1] += v
+        c[2] += v * v
+        c[3] += 1 if v > 0 else 0
+
+
+def rec_line(state, kind, direction):
+    """Строка с рекомендацией. Только по накопленной статистике, не прогноз."""
+    if not REC_ENABLED:
+        return []
+    b = state["rec"].get(f"{kind}|{direction}") or {}
+    best, n_max = None, 0
+    for m in CHECKPOINTS:
+        c = b.get(str(m))
+        if not c:
+            continue
+        n, s, ss, w = c
+        n_max = max(n_max, n)
+        if n < REC_MIN_N:
+            continue
+        mean = s / n
+        var = max(ss / n - mean * mean, 1e-9) * n / (n - 1)
+        t = mean / math.sqrt(var / n)
+        for follow in (1, -1):          # 1 - торговать по сигналу, -1 - против сигнала
+            edge = follow * mean - REC_COST_PCT
+            if edge > 0 and follow * t >= REC_MIN_T and (best is None or edge > best[0]):
+                best = (edge, follow, m, n, w / n if follow == 1 else 1 - w / n)
+    if best:
+        edge, follow, m, n, wins = best
+        side = "ЛОНГ" if direction * follow > 0 else "ШОРТ"
+        return [f"💡 По статистике бота ({n} сигналов этого вида): {side} на {m} мин; в среднем {edge:+.1f}% "
+                f"после издержек ~{REC_COST_PCT}%, в плюс в {wins * 100:.0f}% случаев. Это не прогноз и не гарантия."]
+    if n_max >= REC_MIN_N:
+        return ["💡 По статистике бота у этого вида сигналов преимущества нет: лучше пропустить."]
+    return [f"💡 Рекомендации пока нет: мало статистики ({n_max} из {REC_MIN_N} сигналов этого вида)."]
+
+
 def update_journal(state, prices, now):
     keep = []
     for rec in state["journal"]:
@@ -320,15 +392,43 @@ def update_journal(state, prices, now):
             mv = (p / rec["p"] - 1) * 100 * rec["d"]
             rec["mx"] = max(rec["mx"], mv)
             rec["mn"] = min(rec["mn"], mv)
+            path = rec.setdefault("path", {})
+            for m in CHECKPOINTS:
+                if age >= m and str(m) not in path:
+                    path[str(m)] = round(mv, 2)
             for m in (15, 30, 60):
                 if age >= m and rec.get("r%d" % m) is None:
                     rec["r%d" % m] = round(mv, 2)
         if rec.get("r60") is not None or age > 180:
             for scope in ("day", "all"):
                 _add_stats(state["stats"].setdefault(scope, {}), rec)
+            _add_rec(state, rec)
+            path = rec.get("path", {})
+            state["done"].append([rec["t"], rec["s"], rec["k"], rec["d"], rec["p"], rec.get("pre"),
+                                  rec.get("to"), rec.get("sent", 0), round(rec["mx"], 2), round(rec["mn"], 2)]
+                                 + [path.get(str(m)) for m in CHECKPOINTS])
         else:
             keep.append(rec)
     state["journal"] = keep
+    if len(state["done"]) > DONE_LIMIT:
+        state["done"] = state["done"][-DONE_LIMIT:]
+
+
+def export_csv(state):
+    """Присылает файл со всеми завершёнными сигналами (для разбора вместе с Claude)."""
+    rows = state["done"]
+    if not rows:
+        return
+    buf = io.StringIO()
+    w = csv.writer(buf, delimiter=";")
+    w.writerow(["время_UTC", "монета", "вид", "направление", "цена", "уже_прошло_за_5мин_%", "оборот_сутки_$",
+                "прислано", "лучший_ход_%", "худший_откат_%"] + [f"через_{m}мин_%" for m in CHECKPOINTS])
+    for r in rows:
+        w.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(r[0])), r[1], r[2],
+                    "вверх" if r[3] > 0 else "вниз"] + ["" if x is None else x for x in r[4:]])
+    if send_document("signals.csv", buf.getvalue().encode("utf-8-sig"),
+                     f"Сигналы за сутки: {len(rows)} шт. Проценты - в сторону сигнала."):
+        state["done"] = []
 
 
 def stats_text(bucket):
@@ -368,6 +468,7 @@ def maybe_digest(state, now):
     text.append("Точка отсчёта - цена в момент сигнала. Комиссии и проскальзывание не учтены.")
     send("\n".join(text))
     state["stats"]["day"] = {}
+    export_csv(state)
 
 
 # ======================= сигналы =======================
@@ -377,17 +478,19 @@ def announce(state, key, sym, kind, direction, now, price, lines, cooldown_min, 
     if not cooled_down(state, key, now, price, direction, cooldown_min, step_pct):
         return True
     pre = pre_move(state, sym, now, price, direction)
+    h = state["hist"].get(sym) or []
+    turnover = h[-1][2] if h and len(h[-1]) > 2 else None
     state["last"][key] = [int(now), price, direction]
     recent = [t for t in state["sent_ts"] if t > now - 3600]
     state["sent_ts"] = recent
     quiet_now = not cooled_down(state, "Q:" + sym, now, price, direction, QUIET_MIN, QUIET_STEP_PCT)
     if kind not in SEND_KINDS or quiet_now or len(recent) >= MAX_MSG_PER_HOUR:
-        log_signal(state, sym, kind, direction, now, price, pre)
+        log_signal(state, sym, kind, direction, now, price, pre, turnover, sent=False)
         return True
     state["last"]["Q:" + sym] = [int(now), price, direction]
     state["sent_ts"].append(int(now))
-    send("\n".join(lines))
-    log_signal(state, sym, kind, direction, now, price, pre)
+    send("\n".join(lines + rec_line(state, kind, direction)))
+    log_signal(state, sym, kind, direction, now, price, pre, turnover, sent=True)
     return True
 
 
