@@ -22,6 +22,12 @@ from statistics import median
 
 import requests
 
+try:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+except Exception:          # без часовых поясов макро-календарь просто отключится
+    datetime = ZoneInfo = None
+
 # ---------- Что присылать, а что только записывать ----------
 # Виды сигналов из этого списка приходят в Telegram. Остальные работают "тихо":
 # их результаты записываются и попадают в итоги суток, но сообщений нет.
@@ -100,9 +106,35 @@ QUIET_STEP_PCT = 8.0           # ...если цена не ушла дальше
 
 # ---------- Рекомендация "лонг или шорт и на сколько" (по собственной статистике бота) ----------
 REC_ENABLED = True
-REC_MIN_N = 30                 # сколько завершённых сигналов этого вида нужно для рекомендации
-REC_MIN_T = 2.5                # насколько уверенным должно быть преимущество (t-статистика)
+REC_MIN_N = 60                 # сколько ОТДЕЛЬНЫХ событий этого вида нужно (повторы по монете за 15 минут не считаются)
+REC_MIN_COINS = 20             # и сколько разных монет
+REC_MIN_T = 3.0                # насколько уверенным должно быть преимущество (t-статистика)
 REC_COST_PCT = 0.4             # предполагаемые издержки сделки (комиссии + проскальзывание), %
+
+# ---------- Контекст сигнала: BTC, связь с BTC, рынок, размах, Фибоначчи, ссылки ----------
+CONTEXT_ENABLED = True
+BTC_SYMBOL = "BTCUSDT"
+BETA_ALPHA = 0.002             # скорость обновления связи монеты с BTC (~2 часа памяти)
+BETA_MIN_POLLS = 240           # опросов для начала расчёта связи (~1 час)
+BREADTH_MOVE_PCT = 1.0         # монета считается "растущей/падающей" при движении за 5 минут не меньше, %
+FIB_MIN_RANGE_PCT = 3.0        # уровни Фибоначчи показываем, если размах за 4 часа не меньше, %
+LINKS_ENABLED = True           # ссылки на новости и данные по монете в сообщении
+
+# ---------- Макро-календарь (время указано по Нью-Йорку; источники: ФРС, BLS) ----------
+MACRO_ENABLED = True
+MACRO_BEFORE_MIN = 60          # предупреждать за столько минут до события
+MACRO_AFTER_MIN = 90           # и столько минут после
+MACRO_EVENTS_ET = (
+    [(d + " 14:00", "Решение ФРС по ставке") for d in
+     ("2027-01-27", "2027-03-17", "2027-04-28", "2027-06-09", "2027-07-28", "2027-09-15", "2027-11-17")]
+    + [(d + " 08:30", "Занятость в США (отчёт по рынку труда)") for d in
+       ("2027-01-08", "2027-02-05", "2027-03-05", "2027-04-02", "2027-05-07", "2027-06-04",
+        "2027-07-02", "2027-08-06", "2027-09-03", "2027-10-08", "2027-11-05", "2027-12-03")]
+    + [(d + " 08:30", "Инфляция в США (CPI)") for d in
+       ("2027-01-13", "2027-02-11", "2027-03-10", "2027-04-13", "2027-05-12", "2027-06-10",
+        "2027-07-14", "2027-08-11", "2027-09-14", "2027-10-14", "2027-11-10", "2027-12-10")]
+)
+_MACRO_CACHE = None
 
 # ---------- Журнал сигналов и сводка ----------
 JOURNAL_ENABLED = True
@@ -205,6 +237,12 @@ def load_state():
     state.setdefault("vol", {})
     state.setdefault("done", [])
     state.setdefault("rec", {})
+    state.setdefault("rec2", {})
+    state.setdefault("rec_last", {})
+    state.setdefault("rec_coins", {})
+    state.setdefault("btc", {})
+    state.setdefault("beta", {})
+    state.setdefault("mkt", {})
     state.setdefault("sent_ts", [])
     for scope in state["stats"].values():
         for b in scope.values():
@@ -308,11 +346,105 @@ CHECKPOINTS = (1, 2, 5, 10, 15, 30, 60)   # через сколько минут
 DONE_LIMIT = 6000                          # сколько завершённых сигналов хранить для выгрузки
 
 
-def log_signal(state, sym, kind, direction, now, price, pre=None, turnover=None, sent=False):
+def log_signal(state, sym, kind, direction, now, price, pre=None, turnover=None, sent=False, x=None):
     if JOURNAL_ENABLED:
         state["journal"].append({"s": sym, "k": kind, "d": direction, "t": int(now), "p": price, "pre": pre,
-                                 "to": turnover, "sent": 1 if sent else 0, "path": {},
+                                 "to": turnover, "sent": 1 if sent else 0, "path": {}, "x": x or [],
                                  "mx": 0.0, "mn": 0.0, "r15": None, "r30": None, "r60": None})
+
+
+def macro_events():
+    global _MACRO_CACHE
+    if _MACRO_CACHE is None:
+        out = []
+        try:
+            tz = ZoneInfo("America/New_York")
+            for s, name in MACRO_EVENTS_ET:
+                dt = datetime.strptime(s, "%Y-%m-%d %H:%M").replace(tzinfo=tz)
+                out.append((dt.timestamp(), name))
+        except Exception as e:
+            print("Макро-календарь отключён:", e)
+        _MACRO_CACHE = sorted(out)
+    return _MACRO_CACHE
+
+
+def macro_note(now):
+    """(строка для сообщения или None, название события или пустая строка)."""
+    if not MACRO_ENABLED:
+        return None, ""
+    for ts, name in macro_events():
+        d = (ts - now) / 60
+        if -MACRO_AFTER_MIN <= d <= MACRO_BEFORE_MIN:
+            if d >= 0:
+                return f"⚠️ Через {d:.0f} мин: {name} (волатильность может быть повышена)", name
+            return f"⚠️ {-d:.0f} мин назад: {name} (волатильность повышена)", name
+    return None, ""
+
+
+def _r(v, nd=2):
+    return None if v is None else round(v, nd)
+
+
+def build_context(state, sym, now, price, direction, hist):
+    """Возвращает (строки для сообщения, список признаков для файла)."""
+    lines = []
+    btc = state.get("btc") or {}
+    b5, b15, b60 = btc.get("5"), btc.get("15"), btc.get("60")
+    beta = corr = idio = None
+    s = state["beta"].get(sym)
+    if s and s[3] >= BETA_MIN_POLLS and s[1] > 1e-9 and s[2] > 1e-9:
+        beta = max(-3.0, min(3.0, s[0] / s[1]))
+        corr = max(-1.0, min(1.0, s[0] / math.sqrt(s[1] * s[2])))
+    ref15 = reference(hist, now, 15)
+    ch15 = (price / ref15[1] - 1) * 100 if ref15 and ref15[1] > 0 else None
+    if ch15 is not None and beta is not None and b15 is not None:
+        idio = ch15 - beta * b15
+    mk = state.get("mkt") or {}
+    up, dn = mk.get("up"), mk.get("down")
+
+    pos = rng = trend = None
+    if hist and now - hist[0][0] >= 2 * 3600:
+        win = [h[1] for h in hist if h[0] >= now - 4 * 3600]
+        hi, lo = max(win), min(win)
+        if lo > 0:
+            rng = (hi / lo - 1) * 100
+            pos = (price - lo) / (hi - lo) if hi > lo else 0.5
+        ref4 = reference(hist, now, 240)
+        if ref4 and ref4[1] > 0:
+            trend = (price / ref4[1] - 1) * 100
+
+    if b15 is not None or b60 is not None:
+        parts = []
+        if b15 is not None:
+            parts.append(f"{b15:+.1f}% за 15 мин")
+        if b60 is not None:
+            parts.append(f"{b60:+.1f}% за час")
+        lines.append("BTC: " + ", ".join(parts))
+    if corr is not None and idio is not None:
+        lines.append(f"Связь монеты с BTC: {corr:.2f}; движение за 15 мин без учёта BTC: {idio:+.1f}% "
+                     f"(из {ch15:+.1f}%)")
+    if up is not None and dn is not None:
+        lines.append(f"Рынок за 5 мин: растут {up:.0f}% монет, падают {dn:.0f}%")
+    if pos is not None:
+        lines.append(f"Цена в размахе за 4 ч: {pos * 100:.0f}% (размах {rng:.0f}%)")
+    if rng is not None and rng >= FIB_MIN_RANGE_PCT:
+        hi, lo = max(h[1] for h in hist if h[0] >= now - 4 * 3600), min(h[1] for h in hist if h[0] >= now - 4 * 3600)
+        if direction > 0:
+            lv = [hi - r * (hi - lo) for r in (0.382, 0.5, 0.618)]
+            lines.append("Откаты (Фибоначчи от размаха 4 ч): 38,2% — {:.6g}; 50% — {:.6g}; 61,8% — {:.6g}".format(*lv))
+        else:
+            lv = [lo + r * (hi - lo) for r in (0.382, 0.5, 0.618)]
+            lines.append("Отскоки (Фибоначчи от размаха 4 ч): 38,2% — {:.6g}; 50% — {:.6g}; 61,8% — {:.6g}".format(*lv))
+    note, macro_name = macro_note(now)
+    if note:
+        lines.append(note)
+    if LINKS_ENABLED and sym.endswith("USDT"):
+        base = sym[:-4]
+        lines.append(f"Новости: https://www.google.com/search?q={base}+crypto&tbm=nws")
+        lines.append(f"Данные: https://www.coinglass.com/currencies/{base}")
+    x = [_r(b5), _r(b15), _r(b60), _r(beta), _r(corr), _r(idio), _r(up, 1), _r(dn, 1),
+         _r(pos), _r(trend), _r(rng), macro_name]
+    return lines, x
 
 
 def pre_move(state, sym, now, price, direction):
@@ -339,8 +471,17 @@ def _add_stats(bucket, rec):
 
 
 def _add_rec(state, rec):
-    """Накопление: для вида сигнала и направления - число, сумма, сумма квадратов, плюсы по каждому сроку."""
-    b = state["rec"].setdefault(f"{rec['k']}|{rec['d']}", {})
+    """Накопление по ОТДЕЛЬНЫМ событиям: повторы по той же монете за 15 минут не считаются."""
+    coin_key = f"{rec['s']}|{rec['k']}|{rec['d']}"
+    last = state["rec_last"].get(coin_key)
+    state["rec_last"][coin_key] = rec["t"]
+    if last is not None and rec["t"] - last < 900:
+        return
+    key = f"{rec['k']}|{rec['d']}"
+    coins = state["rec_coins"].setdefault(key, [])
+    if rec["s"] not in coins and len(coins) < 500:
+        coins.append(rec["s"])
+    b = state["rec2"].setdefault(key, {})
     for m in CHECKPOINTS:
         v = (rec.get("path") or {}).get(str(m))
         if v is None:
@@ -356,7 +497,9 @@ def rec_line(state, kind, direction):
     """Строка с рекомендацией. Только по накопленной статистике, не прогноз."""
     if not REC_ENABLED:
         return []
-    b = state["rec"].get(f"{kind}|{direction}") or {}
+    key = f"{kind}|{direction}"
+    b = state["rec2"].get(key) or {}
+    n_coins = len(state["rec_coins"].get(key, []))
     best, n_max = None, 0
     for m in CHECKPOINTS:
         c = b.get(str(m))
@@ -364,7 +507,7 @@ def rec_line(state, kind, direction):
             continue
         n, s, ss, w = c
         n_max = max(n_max, n)
-        if n < REC_MIN_N:
+        if n < REC_MIN_N or n_coins < REC_MIN_COINS:
             continue
         mean = s / n
         var = max(ss / n - mean * mean, 1e-9) * n / (n - 1)
@@ -376,11 +519,11 @@ def rec_line(state, kind, direction):
     if best:
         edge, follow, m, n, wins = best
         side = "ЛОНГ" if direction * follow > 0 else "ШОРТ"
-        return [f"💡 По статистике бота ({n} сигналов этого вида): {side} на {m} мин; в среднем {edge:+.1f}% "
+        return [f"💡 По статистике бота ({n} отдельных событий): {side} на {m} мин; в среднем {edge:+.1f}% "
                 f"после издержек ~{REC_COST_PCT}%, в плюс в {wins * 100:.0f}% случаев. Это не прогноз и не гарантия."]
-    if n_max >= REC_MIN_N:
+    if n_max >= REC_MIN_N and n_coins >= REC_MIN_COINS:
         return ["💡 По статистике бота у этого вида сигналов преимущества нет: лучше пропустить."]
-    return [f"💡 Рекомендации пока нет: мало статистики ({n_max} из {REC_MIN_N} сигналов этого вида)."]
+    return [f"💡 Рекомендации пока нет: мало статистики ({n_max} из {REC_MIN_N} событий, {n_coins} из {REC_MIN_COINS} монет)."]
 
 
 def update_journal(state, prices, now):
@@ -406,7 +549,7 @@ def update_journal(state, prices, now):
             path = rec.get("path", {})
             state["done"].append([rec["t"], rec["s"], rec["k"], rec["d"], rec["p"], rec.get("pre"),
                                   rec.get("to"), rec.get("sent", 0), round(rec["mx"], 2), round(rec["mn"], 2)]
-                                 + [path.get(str(m)) for m in CHECKPOINTS])
+                                 + [path.get(str(m)) for m in CHECKPOINTS] + list(rec.get("x") or []))
         else:
             keep.append(rec)
     state["journal"] = keep
@@ -422,7 +565,8 @@ def export_csv(state):
     buf = io.StringIO()
     w = csv.writer(buf, delimiter=";")
     w.writerow(["время_UTC", "монета", "вид", "направление", "цена", "уже_прошло_за_5мин_%", "оборот_сутки_$",
-                "прислано", "лучший_ход_%", "худший_откат_%"] + [f"через_{m}мин_%" for m in CHECKPOINTS])
+                "прислано", "лучший_ход_%", "худший_откат_%"] + [f"через_{m}мин_%" for m in CHECKPOINTS]
+               + ["btc_5м_%", "btc_15м_%", "btc_60м_%", "бета_к_btc", "корреляция_с_btc", "своё_движение_15м_%", "рынок_растут_%", "рынок_падают_%", "позиция_в_размахе_4ч", "тренд_4ч_%", "размах_4ч_%", "макро"])
     for r in rows:
         w.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(r[0])), r[1], r[2],
                     "вверх" if r[3] > 0 else "вниз"] + ["" if x is None else x for x in r[4:]])
@@ -481,16 +625,22 @@ def announce(state, key, sym, kind, direction, now, price, lines, cooldown_min, 
     h = state["hist"].get(sym) or []
     turnover = h[-1][2] if h and len(h[-1]) > 2 else None
     state["last"][key] = [int(now), price, direction]
+    ctx_lines, x = [], []
+    if CONTEXT_ENABLED:
+        try:
+            ctx_lines, x = build_context(state, sym, now, price, direction, h)
+        except Exception as e:
+            print("Ошибка контекста:", repr(e))
     recent = [t for t in state["sent_ts"] if t > now - 3600]
     state["sent_ts"] = recent
     quiet_now = not cooled_down(state, "Q:" + sym, now, price, direction, QUIET_MIN, QUIET_STEP_PCT)
     if kind not in SEND_KINDS or quiet_now or len(recent) >= MAX_MSG_PER_HOUR:
-        log_signal(state, sym, kind, direction, now, price, pre, turnover, sent=False)
+        log_signal(state, sym, kind, direction, now, price, pre, turnover, sent=False, x=x)
         return True
     state["last"]["Q:" + sym] = [int(now), price, direction]
     state["sent_ts"].append(int(now))
-    send("\n".join(lines + rec_line(state, kind, direction)))
-    log_signal(state, sym, kind, direction, now, price, pre, turnover, sent=True)
+    send("\n".join(lines + ctx_lines + rec_line(state, kind, direction)))
+    log_signal(state, sym, kind, direction, now, price, pre, turnover, sent=True, x=x)
     return True
 
 
@@ -725,10 +875,61 @@ def update_volatility(state, sym, now, price, hist):
     state["vol"][sym] = [round(v[0] + alpha * (r - v[0]), 8), v[1] + 1]
 
 
+def update_beta(state, sym, now, price, hist):
+    """Скользящая связь минутных движений монеты с минутными движениями BTC."""
+    if sym == BTC_SYMBOL:
+        return
+    rb = (state.get("btc") or {}).get("1")
+    if rb is None or not hist or price <= 0:
+        return
+    ref = reference(hist, now, 1)
+    if not ref or ref[1] <= 0:
+        return
+    rc = (price / ref[1] - 1) * 100
+    s = state["beta"].get(sym) or [0.0, 0.0, 0.0, 0]
+    if s[3] >= 50 and s[2] > 0:
+        k = 4 * math.sqrt(s[2]) + 0.05      # рывок самой монеты не должен искажать связь
+        rc = max(-k, min(k, rc))
+    a = max(BETA_ALPHA, 1.0 / (s[3] + 1))
+    state["beta"][sym] = [round(s[0] + a * (rc * rb - s[0]), 8), round(s[1] + a * (rb * rb - s[1]), 8),
+                          round(s[2] + a * (rc * rc - s[2]), 8), s[3] + 1]
+
+
+def update_btc(state, prices, now):
+    h = state["hist"].get(BTC_SYMBOL) or []
+    p = prices.get(BTC_SYMBOL)
+    out = {}
+    if p and h:
+        for m in (1, 5, 15, 60):
+            ref = reference(h, now, m)
+            if ref and ref[1] > 0:
+                out[str(m)] = round((p / ref[1] - 1) * 100, 3)
+    state["btc"] = out
+
+
+def update_breadth(state, now):
+    up = dn = n = 0
+    for hist in state["hist"].values():
+        if not hist:
+            continue
+        ref = reference(hist, now, 5)
+        if not ref or ref[1] <= 0:
+            continue
+        ch = (hist[-1][1] / ref[1] - 1) * 100
+        n += 1
+        if ch >= BREADTH_MOVE_PCT:
+            up += 1
+        elif ch <= -BREADTH_MOVE_PCT:
+            dn += 1
+    if n:
+        state["mkt"] = {"up": round(up / n * 100, 1), "down": round(dn / n * 100, 1), "n": n}
+
+
 def check(state, sym, now, price, turnover, g=None):
     oi, funding, glast = g if g else (None, None, None)
     hist = state["hist"].setdefault(sym, [])
     update_volatility(state, sym, now, price, hist)
+    update_beta(state, sym, now, price, hist)
     hist.append([int(now), price, int(turnover), oi, glast])
     hist = state["hist"][sym] = prune(hist, now)
     ctx = (oi, funding, glast)
@@ -778,19 +979,23 @@ def hot_digest(state, now):
 
 def process(state, data, now, gate=None):
     gate = gate or {}
-    prices = {}
+    prices, turnovers = {}, {}
     for x in data:
         sym = x.get("symbol", "")
         if not sym.endswith("USDT"):
             continue
         try:
-            price = float(x.get("lastPrice") or x.get("last"))
-            turnover = float(x.get("quoteVol") or 0)
+            prices[sym] = float(x.get("lastPrice") or x.get("last"))
+            turnovers[sym] = float(x.get("quoteVol") or 0)
         except (TypeError, ValueError):
             continue
-        prices[sym] = price
-        check(state, sym, now, price, turnover, gate.get(sym))
-    for step in (update_journal, maybe_digest, hot_digest):
+    try:
+        update_btc(state, prices, now)         # движение BTC считается до обработки монет
+    except Exception as e:
+        print("Ошибка BTC:", repr(e))
+    for sym, price in prices.items():
+        check(state, sym, now, price, turnovers[sym], gate.get(sym))
+    for step in (update_journal, update_breadth, maybe_digest, hot_digest):
         try:
             if step is update_journal:
                 step(state, prices, now)
