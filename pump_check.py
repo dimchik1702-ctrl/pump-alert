@@ -13,6 +13,7 @@
 """
 import bisect
 import csv
+import re
 import io
 import json
 import math
@@ -31,7 +32,7 @@ except Exception:          # без часовых поясов макро-ка�
 # ---------- Что присылать, а что только записывать ----------
 # Виды сигналов из этого списка приходят в Telegram. Остальные работают "тихо":
 # их результаты записываются и попадают в итоги суток, но сообщений нет.
-SEND_KINDS = {"СТАРТ", "РАННИЙ", "ПРОБОЙ"}
+SEND_KINDS = {"СТАРТ", "РАННИЙ", "ПРОБОЙ", "ЛИСТИНГ", "ДЕЛИСТИНГ"}
 # Другие виды: "РОСТ", "ПАДЕНИЕ", "РАЗГОН", "НЕОБЫЧНОЕ"
 MAX_MSG_PER_HOUR = 15          # потолок сообщений в час (сверх этого - только запись)
 
@@ -120,6 +121,25 @@ BREADTH_MOVE_PCT = 1.0         # монета считается "растуще
 FIB_MIN_RANGE_PCT = 3.0        # уровни Фибоначчи показываем, если размах за 4 часа не меньше, %
 LINKS_ENABLED = True           # ссылки на новости и данные по монете в сообщении
 
+# ---------- Технический анализ по свечам Bitunix (RSI, полосы Боллинджера, EMA, уровни, фигуры) ----------
+TA_ENABLED = True
+TA_INTERVAL = "15m"
+TA_LIMIT = 100                 # свечей в запросе (максимум у биржи 200)
+TA_CACHE_SEC = 120
+TA_MAX_PER_POLL = 4            # новых запросов свечей за один опрос (лимит биржи 10 в секунду)
+FLAG_IMPULSE_PCT = 6.0         # минимальный импульс перед флагом, %
+KLINE_URL = "https://fapi.bitunix.com/api/v1/futures/market/kline"
+UA = {"User-Agent": "Mozilla/5.0 (compatible; pump-alert)"}
+_KLINE_CACHE = {}
+_kline_budget = [0]
+
+# ---------- Анонсы листингов и делистингов на других биржах ----------
+ANN_ENABLED = True
+ANN_POLL_SEC = 60
+ANN_MAX_AGE_MIN = 180          # анонсы старше этого срока не присылаем
+# Bybit и OKX описаны в официальной документации; Binance и Bitget не проверены (сообщение о работе придёт само)
+ANN_SOURCES = {"Bybit": True, "OKX": True, "Binance": True, "Bitget": True}
+
 # ---------- Макро-календарь (время указано по Нью-Йорку; источники: ФРС, BLS) ----------
 MACRO_ENABLED = True
 MACRO_BEFORE_MIN = 60          # предупреждать за столько минут до события
@@ -162,7 +182,7 @@ STATE_FILE = "state.json"
 LABELS = {
     "РОСТ": "РОСТ", "ПАДЕНИЕ": "ПАДЕНИЕ", "РАННИЙ": "РАННИЙ СИГНАЛ",
     "РАЗГОН": "РАЗГОН", "ПРОБОЙ": "ПРОБОЙ ПОЛКИ", "НЕОБЫЧНОЕ": "НЕОБЫЧНОЕ ДВИЖЕНИЕ",
-    "СТАРТ": "СТАРТ",
+    "СТАРТ": "СТАРТ", "ЛИСТИНГ": "ЛИСТИНГ (анонс биржи)", "ДЕЛИСТИНГ": "ДЕЛИСТИНГ (анонс биржи)",
 }
 
 
@@ -243,6 +263,7 @@ def load_state():
     state.setdefault("btc", {})
     state.setdefault("beta", {})
     state.setdefault("mkt", {})
+    state.setdefault("ann", {"seen": [], "init": {}, "health": {}, "last_poll": 0})
     state.setdefault("sent_ts", [])
     for scope in state["stats"].values():
         for b in scope.values():
@@ -566,7 +587,8 @@ def export_csv(state):
     w = csv.writer(buf, delimiter=";")
     w.writerow(["время_UTC", "монета", "вид", "направление", "цена", "уже_прошло_за_5мин_%", "оборот_сутки_$",
                 "прислано", "лучший_ход_%", "худший_откат_%"] + [f"через_{m}мин_%" for m in CHECKPOINTS]
-               + ["btc_5м_%", "btc_15м_%", "btc_60м_%", "бета_к_btc", "корреляция_с_btc", "своё_движение_15м_%", "рынок_растут_%", "рынок_падают_%", "позиция_в_размахе_4ч", "тренд_4ч_%", "размах_4ч_%", "макро"])
+               + ["btc_5м_%", "btc_15м_%", "btc_60м_%", "бета_к_btc", "корреляция_с_btc", "своё_движение_15м_%", "рынок_растут_%", "рынок_падают_%", "позиция_в_размахе_4ч", "тренд_4ч_%", "размах_4ч_%", "макро"]
+               + ["RSI_15м", "ATR_15м_%", "Боллинджер_позиция", "Боллинджер_ширина_к_обычной", "тренд_EMA", "объём_свечи_к_среднему", "до_сопротивления_%", "до_поддержки_%", "свеча", "фигуры"])
     for r in rows:
         w.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(r[0])), r[1], r[2],
                     "вверх" if r[3] > 0 else "вниз"] + ["" if x is None else x for x in r[4:]])
@@ -608,6 +630,8 @@ def maybe_digest(state, now):
     allt = stats_text(state["stats"].get("all", {}))
     if allt:
         text += ["", "За всё время наблюдений:"] + allt
+    if ANN_ENABLED:
+        text += ["", "Источники анонсов листингов за сутки:"] + ann_health_lines(state)
     text.append("")
     text.append("Точка отсчёта - цена в момент сигнала. Комиссии и проскальзывание не учтены.")
     send("\n".join(text))
@@ -631,6 +655,15 @@ def announce(state, key, sym, kind, direction, now, price, lines, cooldown_min, 
             ctx_lines, x = build_context(state, sym, now, price, direction, h)
         except Exception as e:
             print("Ошибка контекста:", repr(e))
+    if len(x) != 12:
+        ctx_lines, x = [], [None] * 12
+    ta_lines, ta_x = [], [None] * 10
+    if TA_ENABLED:
+        try:
+            ta_lines, ta_x = ta_context(sym, now, price, direction)
+        except Exception as e:
+            print("Ошибка ТА:", repr(e))
+    ctx_lines, x = ctx_lines + ta_lines, x + ta_x
     recent = [t for t in state["sent_ts"] if t > now - 3600]
     state["sent_ts"] = recent
     quiet_now = not cooled_down(state, "Q:" + sym, now, price, direction, QUIET_MIN, QUIET_STEP_PCT)
@@ -938,6 +971,449 @@ def check(state, sym, now, price, turnover, g=None):
         detector(state, sym, now, price, turnover, hist, ctx)
 
 
+# ======================= технический анализ по свечам Bitunix =======================
+
+def fetch_klines(sym, interval=None, limit=None):
+    """Свечи с Bitunix (с кэшем и лимитом запросов за один опрос). Возвращает список от старых к новым или None."""
+    interval, limit = interval or TA_INTERVAL, limit or TA_LIMIT
+    key = (sym, interval)
+    now = time.time()
+    c = _KLINE_CACHE.get(key)
+    if c and now - c[0] < TA_CACHE_SEC:
+        return c[1]
+    if _kline_budget[0] <= 0:
+        return None
+    _kline_budget[0] -= 1
+    try:
+        r = requests.get(KLINE_URL, params={"symbol": sym, "interval": interval, "limit": limit},
+                         headers=UA, timeout=8)
+        r.raise_for_status()
+        bars = sorted(({"t": int(x["time"]), "o": float(x["open"]), "h": float(x["high"]),
+                        "l": float(x["low"]), "c": float(x["close"]), "v": float(x.get("quoteVol") or 0)}
+                       for x in (r.json().get("data") or [])), key=lambda b: b["t"])
+        _KLINE_CACHE[key] = (now, bars)
+        return bars
+    except Exception as e:
+        print("Свечи недоступны:", sym, repr(e)[:80])
+        return None
+
+
+def _ema(vals, n):
+    k = 2.0 / (n + 1)
+    e, out = vals[0], [vals[0]]
+    for v in vals[1:]:
+        e = v * k + e * (1 - k)
+        out.append(e)
+    return out
+
+
+def _rsi(closes, n=14):
+    if len(closes) < n + 1:
+        return None
+    gain = loss = 0.0
+    for i in range(1, n + 1):
+        d = closes[i] - closes[i - 1]
+        gain += max(d, 0)
+        loss += max(-d, 0)
+    ag, al = gain / n, loss / n
+    for i in range(n + 1, len(closes)):
+        d = closes[i] - closes[i - 1]
+        ag = (ag * (n - 1) + max(d, 0)) / n
+        al = (al * (n - 1) + max(-d, 0)) / n
+    return 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
+
+
+def _atr_pct(bars, n=14):
+    if len(bars) < n + 1:
+        return None
+    trs = [max(b["h"] - b["l"], abs(b["h"] - p["c"]), abs(b["l"] - p["c"])) for p, b in zip(bars, bars[1:])]
+    atr = sum(trs[-n:]) / n
+    return atr / bars[-1]["c"] * 100 if bars[-1]["c"] > 0 else None
+
+
+def _bands(closes, n=20, k=2.0):
+    w = closes[-n:]
+    m = sum(w) / n
+    sd = math.sqrt(sum((x - m) ** 2 for x in w) / n)
+    return m - k * sd, m, m + k * sd
+
+
+def _swings(bars, k=2):
+    highs, lows = [], []
+    for i in range(k, len(bars) - k):
+        win = bars[i - k:i + k + 1]
+        if bars[i]["h"] >= max(b["h"] for b in win) and bars[i]["h"] > bars[i - 1]["h"]:
+            highs.append((i, bars[i]["h"]))
+        if bars[i]["l"] <= min(b["l"] for b in win) and bars[i]["l"] < bars[i - 1]["l"]:
+            lows.append((i, bars[i]["l"]))
+    return highs, lows
+
+
+def _slope_total_pct(points):
+    """Изменение линии тренда по точкам (индекс, значение) за весь отрезок, % от среднего."""
+    n = len(points)
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    mx, my = sum(xs) / n, sum(ys) / n
+    den = sum((x - mx) ** 2 for x in xs)
+    if den == 0 or my == 0:
+        return 0.0
+    slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+    return slope * (xs[-1] - xs[0]) / my * 100
+
+
+def _candle(prev, last):
+    body = abs(last["c"] - last["o"])
+    rng = last["h"] - last["l"]
+    if rng <= 0:
+        return ""
+    up_w = last["h"] - max(last["o"], last["c"])
+    lo_w = min(last["o"], last["c"]) - last["l"]
+    if body <= 0.1 * rng:
+        return "доджи (нерешительность)"
+    pb = abs(prev["c"] - prev["o"])
+    if last["c"] > last["o"] and prev["c"] < prev["o"] and last["o"] <= prev["c"] and last["c"] >= prev["o"] and body > pb:
+        return "бычье поглощение"
+    if last["c"] < last["o"] and prev["c"] > prev["o"] and last["o"] >= prev["c"] and last["c"] <= prev["o"] and body > pb:
+        return "медвежье поглощение"
+    if lo_w >= 2 * body and up_w <= 0.35 * body + 1e-12 * rng:
+        return "молот (возможный разворот вверх)"
+    if up_w >= 2 * body and lo_w <= 0.35 * body + 1e-12 * rng:
+        return "падающая звезда (возможный разворот вниз)"
+    return ""
+
+
+def _chart_patterns(bars, price):
+    """Простые правила для фигур. Это эвристика, а не «как видит трейдер»."""
+    out = []
+    n = len(bars)
+    if n < 40:
+        return out
+    look = bars[-17:-1]
+    top, bot = max(b["h"] for b in look), min(b["l"] for b in look)
+    if price > top * 1.003:
+        out.append("пробой 4-часового максимума")
+    elif price < bot * 0.997:
+        out.append("пробой 4-часового минимума")
+
+    highs, lows = _swings(bars[-80:])
+    off = max(0, n - 80)
+    highs = [(i + off, v) for i, v in highs]
+    lows = [(i + off, v) for i, v in lows]
+    # двойная вершина / двойное дно
+    if len(highs) >= 2:
+        (i1, h1), (i2, h2) = highs[-2], highs[-1]
+        if i2 - i1 >= 5 and abs(h1 - h2) / max(h1, h2) <= 0.01:
+            trough = min(b["l"] for b in bars[i1:i2 + 1])
+            if (min(h1, h2) - trough) / min(h1, h2) >= 0.02 and price < min(h1, h2):
+                out.append("двойная вершина (подтверждена)" if price < trough else "двойная вершина (формируется)")
+    if len(lows) >= 2:
+        (i1, l1), (i2, l2) = lows[-2], lows[-1]
+        if i2 - i1 >= 5 and abs(l1 - l2) / max(l1, l2) <= 0.01:
+            peak = max(b["h"] for b in bars[i1:i2 + 1])
+            if (peak - max(l1, l2)) / max(l1, l2) >= 0.02 and price > max(l1, l2):
+                out.append("двойное дно (подтверждено)" if price > peak else "двойное дно (формируется)")
+    # треугольники
+    rh = [p for p in highs if p[0] >= n - 50][-3:]
+    rl = [p for p in lows if p[0] >= n - 50][-3:]
+    if len(rh) >= 3 and len(rl) >= 3:
+        sh, sl = _slope_total_pct(rh), _slope_total_pct(rl)
+        if abs(sh) < 1.2 and sl >= 1.5:
+            out.append("восходящий треугольник")
+        elif abs(sl) < 1.2 and sh <= -1.5:
+            out.append("нисходящий треугольник")
+        elif sh <= -1.5 and sl >= 1.5:
+            out.append("симметричный треугольник (сужение)")
+    # флаг: сильный импульс, затем неглубокая пауза на падающем объёме
+    recent = bars[-22:]
+    pk = max(range(len(recent)), key=lambda i: recent[i]["h"])
+    tr = min(range(len(recent)), key=lambda i: recent[i]["l"])
+    for sign, p_idx, name in ((1, pk, "бычий флаг"), (-1, tr, "медвежий флаг")):
+        after = recent[p_idx + 1:]
+        before = recent[max(0, p_idx - 8):p_idx + 1]
+        if not 3 <= len(after) <= 12 or len(before) < 3:
+            continue
+        if sign > 0:
+            base = min(b["l"] for b in before)
+            imp = recent[p_idx]["h"] - base
+            pull = recent[p_idx]["h"] - min(b["l"] for b in after)
+            ok = base > 0 and imp / base * 100 >= FLAG_IMPULSE_PCT and pull <= 0.382 * imp
+        else:
+            base = max(b["h"] for b in before)
+            imp = base - recent[p_idx]["l"]
+            pull = max(b["h"] for b in after) - recent[p_idx]["l"]
+            ok = base > 0 and imp / base * 100 >= FLAG_IMPULSE_PCT and pull <= 0.382 * imp
+        if ok:
+            va = sum(b["v"] for b in after) / len(after)
+            vb = sum(b["v"] for b in before) / len(before)
+            if vb > 0 and va < vb:
+                out.append(name)
+    return out
+
+
+def ta_context(sym, now, price, direction):
+    """(строки для сообщения, 10 признаков для файла)."""
+    empty = [None] * 10
+    if not TA_ENABLED:
+        return [], empty
+    bars = fetch_klines(sym)
+    if not bars or len(bars) < 60:
+        return [], empty
+    bars = bars[:-1]                      # последняя свеча ещё формируется
+    closes = [b["c"] for b in bars]
+    rsi = _rsi(closes)
+    atr = _atr_pct(bars)
+    lo_b, mid_b, up_b = _bands(closes + [price])
+    pos = (price - lo_b) / (up_b - lo_b) if up_b > lo_b else None
+    widths = []
+    for i in range(len(closes) - 50, len(closes)):
+        if i >= 20:
+            a, m, b_ = _bands(closes[:i + 1])
+            widths.append((b_ - a) / m if m else 0)
+    wr = None
+    if widths and mid_b:
+        med = sorted(widths)[len(widths) // 2]
+        wr = ((up_b - lo_b) / mid_b) / med if med > 0 else None
+    e20, e50 = _ema(closes, 20)[-1], _ema(closes, 50)[-1]
+    trend = 1 if (e20 > e50 and price > e20) else (-1 if (e20 < e50 and price < e20) else 0)
+    prev_v = [b["v"] for b in bars[-21:-1]]
+    vr = bars[-1]["v"] / (sum(prev_v) / len(prev_v)) if prev_v and sum(prev_v) > 0 else None
+
+    highs, lows = _swings(bars[-100:])
+    res = [v for _, v in highs if v > price * 1.0005]
+    sup = [v for _, v in lows if v < price * 0.9995]
+    d_res = d_sup = touches = None
+    if res:
+        near = min(res)
+        d_res = (near / price - 1) * 100
+        touches = sum(1 for _, v in highs if abs(v / near - 1) <= 0.005)
+    if sup:
+        d_sup = (max(sup) / price - 1) * 100
+    candle = _candle(bars[-2], bars[-1])
+    pats = _chart_patterns(bars, price)
+
+    lines = []
+    parts = []
+    if rsi is not None:
+        tag = " (перекуплен)" if rsi >= 70 else (" (перепродан)" if rsi <= 30 else "")
+        parts.append(f"RSI {rsi:.0f}{tag}")
+    if pos is not None:
+        parts.append("цена выше верхней полосы Боллинджера" if pos > 1 else
+                     "цена ниже нижней полосы Боллинджера" if pos < 0 else f"в полосах Боллинджера на {pos * 100:.0f}%")
+    if wr is not None and wr < 0.6:
+        parts.append("полосы сжаты")
+    parts.append("тренд вверх (EMA20>EMA50)" if trend > 0 else "тренд вниз (EMA20<EMA50)" if trend < 0 else "тренд неясен")
+    if vr is not None:
+        parts.append(f"объём свечи ×{vr:.1f}")
+    lines.append(f"ТА ({TA_INTERVAL}): " + "; ".join(parts))
+    lv = []
+    if d_res is not None:
+        lv.append(f"сопротивление {d_res:+.1f}% ({touches} кас.)")
+    if d_sup is not None:
+        lv.append(f"поддержка {d_sup:+.1f}%")
+    if lv:
+        lines.append("Уровни: " + ", ".join(lv))
+    extra = pats + ([f"свеча: {candle}"] if candle else [])
+    if extra:
+        lines.append("Фигуры: " + "; ".join(extra))
+    x = [_r(rsi, 1), _r(atr), _r(pos), _r(wr), trend, _r(vr), _r(d_res), _r(d_sup), candle, "; ".join(pats)]
+    return lines, x
+
+
+# ======================= анонсы листингов и делистингов =======================
+
+def _get_json(url, params=None):
+    r = requests.get(url, params=params, headers=UA, timeout=10)
+    r.raise_for_status()
+    return r.json()
+
+
+def ann_bybit():
+    out = []
+    for typ, hint in (("new_crypto", "ЛИСТИНГ"), ("delistings", "ДЕЛИСТИНГ")):
+        js = _get_json("https://api.bybit.com/v5/announcements/index",
+                       {"locale": "en-US", "type": typ, "limit": 20})
+        if js.get("retCode") != 0:
+            raise RuntimeError(f"retCode {js.get('retCode')}: {js.get('retMsg')}")
+        for x in js["result"]["list"]:
+            ts = (x.get("publishTime") or x.get("dateTimestamp") or 0) / 1000
+            out.append({"id": "bybit:" + x["url"], "title": x["title"], "url": x["url"], "ts": ts, "hint": hint})
+    return out
+
+
+def ann_okx():
+    out = []
+    for typ, hint in (("announcements-new-listings", "ЛИСТИНГ"), ("announcements-delistings", "ДЕЛИСТИНГ")):
+        js = _get_json("https://www.okx.com/api/v5/support/announcements", {"annType": typ})
+        if str(js.get("code")) != "0":
+            raise RuntimeError(f"code {js.get('code')}: {js.get('msg')}")
+        for page in js.get("data") or []:
+            for x in page.get("details") or []:
+                out.append({"id": "okx:" + x["url"], "title": x["title"], "url": x["url"],
+                            "ts": int(x.get("pTime") or 0) / 1000, "hint": hint})
+    return out
+
+
+def ann_binance():      # не проверен: адрес известен по практике, в документации его нет
+    out = []
+    for cat, hint in ((48, "ЛИСТИНГ"), (161, "ДЕЛИСТИНГ")):
+        js = _get_json("https://www.binance.com/bapi/composite/v1/public/cms/article/list/query",
+                       {"type": 1, "catalogId": cat, "pageNo": 1, "pageSize": 15})
+        for c in (js.get("data") or {}).get("catalogs") or []:
+            for x in c.get("articles") or []:
+                url = "https://www.binance.com/en/support/announcement/" + str(x.get("code"))
+                out.append({"id": "binance:" + str(x.get("code")), "title": x.get("title", ""), "url": url,
+                            "ts": int(x.get("releaseDate") or 0) / 1000, "hint": hint})
+    return out
+
+
+def ann_bitget():       # не проверен
+    js = _get_json("https://api.bitget.com/api/v2/public/annoucements",
+                   {"language": "en_US", "annType": "coin_listings"})
+    return [{"id": "bitget:" + str(x.get("annId")), "title": x.get("annTitle", ""), "url": x.get("annUrl", ""),
+             "ts": int(x.get("cTime") or 0) / 1000, "hint": None} for x in js.get("data") or []]
+
+
+ANN_FETCHERS = (("Bybit", ann_bybit), ("OKX", ann_okx), ("Binance", ann_binance), ("Bitget", ann_bitget))
+TICKER_RE = re.compile(r"\(([A-Z0-9]{2,12})\)")
+PERP_RE = re.compile(r"\b([A-Z0-9]{2,12})USDT\b")
+NOT_TICKERS = {"USDT", "USDC", "USD", "PERP", "VIP", "API", "KYC", "UTC", "NFT", "ETF", "EUR", "TRY", "BRL"}
+
+
+def ann_kind(title, hint):
+    t = title.lower()
+    if hint:
+        return hint
+    if "delist" in t or "removal" in t or "monitoring tag" in t or "seed tag" in t:
+        return "ДЕЛИСТИНГ"
+    if "list" in t or "perpetual" in t or "launch" in t:
+        return "ЛИСТИНГ"
+    return None
+
+
+def ann_tickers(title):
+    found = TICKER_RE.findall(title) + PERP_RE.findall(title)
+    return [t for t in dict.fromkeys(found) if t not in NOT_TICKERS]
+
+
+def ann_match(ticker, prices):
+    for prefix in ("", "1000", "10000", "100000", "1000000", "1M"):
+        s = f"{prefix}{ticker}USDT"
+        if s in prices:
+            return s
+    return None
+
+
+def _price_at(hist, ts):
+    found = None
+    for h in hist or []:
+        if h[0] <= ts:
+            found = h
+        else:
+            break
+    return found[1] if found else None
+
+
+def handle_announcement(state, name, it, prices, now):
+    kind = ann_kind(it["title"], it.get("hint"))
+    age_min = (now - it["ts"]) / 60 if it["ts"] else None
+    if not kind or (age_min is not None and age_min > ANN_MAX_AGE_MIN):
+        return
+    direction = 1 if kind == "ЛИСТИНГ" else -1
+    for ticker in ann_tickers(it["title"]):
+        sym = ann_match(ticker, prices)
+        if not sym:
+            continue
+        ck = f"N:{sym}:{kind}"
+        if not cooled_down(state, ck, now, prices[sym], direction, 20, 1e9):
+            continue
+        state["last"][ck] = [int(now), prices[sym], direction]
+        price = prices[sym]
+        hist = state["hist"].get(sym) or []
+        p0 = _price_at(hist, it["ts"]) if it["ts"] else None
+        since = (price / p0 - 1) * 100 if p0 else None
+        head = "🆕 ЛИСТИНГ" if kind == "ЛИСТИНГ" else "⛔ ДЕЛИСТИНГ / ПРЕДУПРЕЖДЕНИЕ"
+        lines = [f"{head} на {name}: {ticker}",
+                 f"«{it['title'][:140]}»"]
+        if age_min is not None:
+            lines.append(f"Анонс опубликован {age_min:.0f} мин назад (бот мог заметить его позже)")
+        lines.append(f"На Bitunix: {sym}, цена {price}" + (f" ({since:+.1f}% с момента анонса)" if since is not None else ""))
+        lines.append("Влияние на цену не гарантировано: часть движения часто происходит в первые секунды.")
+        ctx_lines, x = [], [None] * 12
+        try:
+            if CONTEXT_ENABLED:
+                ctx_lines, x = build_context(state, sym, now, price, direction, hist)
+            ta_lines, ta_x = ta_context(sym, now, price, direction)
+            ctx_lines += ta_lines
+            x = x + ta_x
+        except Exception as e:
+            print("Ошибка контекста анонса:", repr(e))
+            x = [None] * 22
+        if it.get("url"):
+            lines.append(it["url"])
+        send("\n".join(lines + ctx_lines))
+        pre = None if since is None else round(since * direction, 2)
+        turn = hist[-1][2] if hist and len(hist[-1]) > 2 else None
+        log_signal(state, sym, kind, direction, now, price, pre, turn, sent=True, x=x)
+
+
+def announcements_step(state, prices, now):
+    if not ANN_ENABLED or now - state["ann"].get("last_poll", 0) < ANN_POLL_SEC:
+        return
+    a = state["ann"]
+    a["last_poll"] = now
+    seen = set(a["seen"])
+    for name, fn in ANN_FETCHERS:
+        if not ANN_SOURCES.get(name):
+            continue
+        h = a["health"].setdefault(name, {"ok": 0, "fail": 0, "err": "", "n": 0})
+        try:
+            items = fn()
+        except Exception as e:
+            h["fail"] += 1
+            h["err"] = f"{type(e).__name__}: {str(e)[:90]}"
+            continue
+        h["ok"] += 1
+        h["n"] = len(items)
+        first = not a["init"].get(name)
+        a["init"][name] = True
+        for it in sorted(items, key=lambda i: i["ts"]):
+            if it["id"] in seen:
+                continue
+            seen.add(it["id"])
+            a["seen"].append(it["id"])
+            if first:
+                continue            # первый опрос только запоминает уже вышедшие анонсы
+            try:
+                handle_announcement(state, name, it, prices, now)
+            except Exception as e:
+                print("Ошибка анонса:", repr(e))
+    a["seen"] = a["seen"][-3000:]
+    enabled = [n for n, _ in ANN_FETCHERS if ANN_SOURCES.get(n)]
+    if (not a.get("reported") and enabled
+            and all(a["init"].get(n) or a["health"].get(n, {}).get("fail", 0) >= 2 for n in enabled)):
+        a["reported"] = True
+        send("🔎 Проверка источников анонсов листингов:\n" + "\n".join(ann_health_lines(state, reset=False)))
+
+
+def ann_health_lines(state, reset=True):
+    out = []
+    for name, _ in ANN_FETCHERS:
+        if not ANN_SOURCES.get(name):
+            continue
+        h = state["ann"]["health"].get(name)
+        if not h:
+            out.append(f"{name}: пока не опрашивался")
+            continue
+        if h["ok"] == 0:
+            out.append(f"{name}: не работает ({h['err'] or 'нет данных'})")
+        else:
+            tail = f", ошибок {h['fail']}" if h["fail"] else ""
+            out.append(f"{name}: работает (удачных запросов {h['ok']}{tail}; в ответе {h['n']} анонсов)")
+        if reset:
+            h["ok"] = h["fail"] = 0
+    return out
+
+
 # ======================= «горячие монеты» =======================
 
 def hot_digest(state, now):
@@ -993,11 +1469,12 @@ def process(state, data, now, gate=None):
         update_btc(state, prices, now)         # движение BTC считается до обработки монет
     except Exception as e:
         print("Ошибка BTC:", repr(e))
+    _kline_budget[0] = TA_MAX_PER_POLL
     for sym, price in prices.items():
         check(state, sym, now, price, turnovers[sym], gate.get(sym))
-    for step in (update_journal, update_breadth, maybe_digest, hot_digest):
+    for step in (update_journal, update_breadth, announcements_step, maybe_digest, hot_digest):
         try:
-            if step is update_journal:
+            if step in (update_journal, announcements_step):
                 step(state, prices, now)
             else:
                 step(state, now)
