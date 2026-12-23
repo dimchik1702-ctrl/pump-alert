@@ -364,7 +364,9 @@ def extra_lines(hist, now, price, ctx, minutes, ref=None):
 # ======================= журнал сигналов =======================
 
 CHECKPOINTS = (1, 2, 5, 10, 15, 30, 60)   # через сколько минут после сигнала фиксируем цену
-DONE_LIMIT = 6000                          # сколько завершённых сигналов хранить для выгрузки
+DONE_LIMIT = 15000                         # сколько завершённых сигналов копить до выгрузки файла
+CSV_WEEKDAY = 6                            # когда присылать файл: 0 - понедельник ... 6 - воскресенье; None - каждые сутки
+DAY_NAMES = ["понедельник", "вторник", "среду", "четверг", "пятницу", "субботу", "воскресенье"]
 
 
 def log_signal(state, sym, kind, direction, now, price, pre=None, turnover=None, sent=False, x=None):
@@ -593,7 +595,7 @@ def export_csv(state):
         w.writerow([time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(r[0])), r[1], r[2],
                     "вверх" if r[3] > 0 else "вниз"] + ["" if x is None else x for x in r[4:]])
     if send_document("signals.csv", buf.getvalue().encode("utf-8-sig"),
-                     f"Сигналы за сутки: {len(rows)} шт. Проценты - в сторону сигнала."):
+                     f"Сигналы с прошлой выгрузки: {len(rows)} шт. Проценты - в сторону сигнала."):
         state["done"] = []
 
 
@@ -630,13 +632,16 @@ def maybe_digest(state, now):
     allt = stats_text(state["stats"].get("all", {}))
     if allt:
         text += ["", "За всё время наблюдений:"] + allt
+    if CSV_WEEKDAY is not None and g.tm_wday != CSV_WEEKDAY:
+        text += ["", f"Файл signals.csv придёт в {DAY_NAMES[CSV_WEEKDAY]} (накоплено сигналов: {len(state['done'])})."]
     if ANN_ENABLED:
         text += ["", "Источники анонсов листингов за сутки:"] + ann_health_lines(state)
     text.append("")
     text.append("Точка отсчёта - цена в момент сигнала. Комиссии и проскальзывание не учтены.")
     send("\n".join(text))
     state["stats"]["day"] = {}
-    export_csv(state)
+    if CSV_WEEKDAY is None or g.tm_wday == CSV_WEEKDAY:
+        export_csv(state)
 
 
 # ======================= сигналы =======================
